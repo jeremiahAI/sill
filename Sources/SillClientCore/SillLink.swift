@@ -13,8 +13,8 @@ public enum SillLane: Sendable, CaseIterable {
         switch kind.rawValue {
         case 0, 1, 44: return .video
         case 43: return .audio
-        case 2...5: return .bulk
-        case 8, 26...28: return .input
+        case 3, 4, 5, 34: return .bulk
+        case 8, 26, 28, 45: return .input
         default: return .control
         }
     }

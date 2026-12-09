@@ -35,6 +35,7 @@ public enum ShortcutMap {
     public enum Mode: CaseIterable { case shortcuts, exact }
     public static func key(_ usage: UInt16, modifiers: UInt64, client: OS = .macos,
                            host: OS = .macos, mode: Mode) -> (usage: UInt16, modifiers: UInt64) {
+        let modifiers = modifiers & 0x1F_0000
         guard client != host, mode == .shortcuts else { return (usage, modifiers) }
         var mapped = usage
         switch usage {
@@ -47,6 +48,42 @@ public enum ShortcutMap {
         let control: UInt64 = 1 << 18, gui: UInt64 = 1 << 20
         let flags = (modifiers & ~(control | gui)) | ((modifiers & control) << 2) | ((modifiers & gui) >> 2)
         return (mapped, flags)
+    }
+}
+
+/// Tracks the usage actually sent, even if host settings change before key-up.
+public struct ViewerKeys {
+    private var held: [UInt16: UInt16] = [:]
+    public init() {}
+    public mutating func key(_ usage: UInt16, down: Bool, flags: UInt64,
+                             host: ShortcutMap.OS, mode: ShortcutMap.Mode) -> [InputEvent] {
+        let mapped = ShortcutMap.key(usage, modifiers: flags, host: host, mode: mode)
+        if usage == 57 {
+            return down ? [.key(hidUsage: 57, down: true, modifiers: mapped.modifiers),
+                           .key(hidUsage: 57, down: false, modifiers: mapped.modifiers)] : []
+        }
+        if down {
+            let sent = held[usage] ?? mapped.usage
+            held[usage] = sent
+            return [.key(hidUsage: sent, down: true, modifiers: mapped.modifiers)]
+        }
+        guard let sent = held.removeValue(forKey: usage) else { return [] }
+        return [.key(hidUsage: sent, down: false, modifiers: mapped.modifiers)]
+    }
+    public mutating func flagsChanged(_ usage: UInt16, flags: UInt64,
+                                      host: ShortcutMap.OS, mode: ShortcutMap.Mode) -> [InputEvent] {
+        // NX_DEVICE* masks from IOKit/hidsystem/IOLLEvent.h, independent of AppKit.
+        let masks: [UInt16: UInt64] = [0xE0: 0x1, 0xE1: 0x2, 0xE5: 0x4,
+            0xE3: 0x8, 0xE7: 0x10, 0xE2: 0x20, 0xE6: 0x40, 0xE4: 0x2000]
+        // Caps Lock changes represent toggles, not a key held on the remote host.
+        if usage == 57 { return key(usage, down: true, flags: flags, host: host, mode: mode) }
+        guard let mask = masks[usage] else { return [] }
+        return key(usage, down: flags & mask != 0, flags: flags, host: host, mode: mode)
+    }
+    public mutating func release() -> [InputEvent] {
+        let events = held.sorted { $0.key < $1.key }.map { InputEvent.key(hidUsage: $0.value, down: false, modifiers: 0) }
+        held.removeAll()
+        return events
     }
 }
 
@@ -65,6 +102,13 @@ public enum ViewerGeometry {
 }
 
 public enum ViewerScroll {
+    public static func delta(dx: Double, dy: Double, precise: Bool, size: CGSize) -> CGPoint? {
+        guard size.width > 0, size.height > 0, dx != 0 || dy != 0 else { return nil }
+        let step = precise ? 1.0 : 20.0
+        let factor = ScrollDirection.factor(precise ? .trackpad : .wheel, reversed: false)
+        return CGPoint(x: dx * step / size.width * factor, y: dy * step / size.height * factor)
+    }
+
     // NSEvent.Phase raw values, kept pure so the phase policy can be tested without AppKit.
     public static func boundaries(phase: UInt, momentum: UInt) -> [ScrollPhase] {
         var result: [ScrollPhase] = []

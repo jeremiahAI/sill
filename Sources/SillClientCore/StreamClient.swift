@@ -594,21 +594,29 @@ import StreamProtocol
     }()
     /// On `queue`: the picture removed until the next keyframe (a locked Mac, docs/locked-mac-plan.md).
     /// Nil until the display view exists: then there is no picture to remove.
-    public var onBlank: (() -> Void)?
-
+    private let videoCallbackLock = NSLock()
+    private var blankCallback: (() -> Void)?
+    private var parameterSetsCallback: ((ParameterSets) -> Void)?
+    private var frameCallback: ((Data, Bool) -> Void)?
+    public var onBlank: (() -> Void)? {
+        get { videoCallbackLock.lock(); defer { videoCallbackLock.unlock() }; return blankCallback }
+        set { videoCallbackLock.lock(); defer { videoCallbackLock.unlock() }; blankCallback = newValue }
+    }
     public var onParameterSets: ((ParameterSets) -> Void)? {
-        didSet {
-            // The display view is only created once the UI switches to the stream screen, which
-            // can land after the host's parameter sets have already arrived. Replay the last ones
-            // so a stream that is already running is not stuck waiting for the next set.
-            let callback = onParameterSets
+        get { videoCallbackLock.lock(); defer { videoCallbackLock.unlock() }; return parameterSetsCallback }
+        set {
+            videoCallbackLock.lock(); parameterSetsCallback = newValue; videoCallbackLock.unlock()
+            // Replay sets that arrived before the view was attached. The callback itself runs unlocked.
             queue.async { [weak self] in
                 guard let self, let ps = self.lastParameterSets else { return }
-                callback?(ps)
+                self.onParameterSets?(ps)
             }
         }
     }
-    public var onFrame: ((_ data: Data, _ isKeyframe: Bool) -> Void)?
+    public var onFrame: ((Data, Bool) -> Void)? {
+        get { videoCallbackLock.lock(); defer { videoCallbackLock.unlock() }; return frameCallback }
+        set { videoCallbackLock.lock(); defer { videoCallbackLock.unlock() }; frameCallback = newValue }
+    }
 
     // Discovery (main thread). Two browsers: the network one always runs and never uses
     // peer-to-peer; the nearby one runs only when DiscoveryPolicy says, never while connected.

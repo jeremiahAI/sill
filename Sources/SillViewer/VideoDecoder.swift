@@ -8,16 +8,39 @@ final class VideoDecoder {
     private(set) var format: CMVideoFormatDescription?
     private var previous: Data?
     private var waiting = true
-    private var session: VTDecompressionSession?
+    struct Session {
+        var decode: (CMSampleBuffer) -> (succeeded: Bool, image: CVPixelBuffer?)
+        var invalidate: () -> Void
+    }
+    private var session: Session?
+    private let makeSession: (CMVideoFormatDescription) -> Session?
+    init(makeSession: @escaping (CMVideoFormatDescription) -> Session? = VideoDecoder.makeSession) {
+        self.makeSession = makeSession
+    }
+    private static func makeSession(_ format: CMVideoFormatDescription) -> Session? {
+        var session: VTDecompressionSession?
+        guard VTDecompressionSessionCreate(allocator: nil, formatDescription: format, decoderSpecification: nil,
+            imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary,
+            outputCallback: nil, decompressionSessionOut: &session) == noErr, let session else { return nil }
+        return Session(decode: { sample in
+            var decoded: CVPixelBuffer?
+            let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
+                guard status == noErr else { return }
+                decoded = image
+            }
+            VTDecompressionSessionWaitForAsynchronousFrames(session)
+            return (status == noErr && decoded != nil, decoded)
+        }, invalidate: { VTDecompressionSessionInvalidate(session) })
+    }
     var onPictureBack: (() -> Void)?
     var onFailure: (() -> Void)?
     var onSize: ((CGSize) -> Void)?
     var onSample: ((CMSampleBuffer) -> Void)?
     var onImage: ((CVPixelBuffer, Double) -> Void)?
     var headless = false
-    deinit { if let session { VTDecompressionSessionInvalidate(session) } }
+    deinit { if let session { session.invalidate() } }
     func apply(_ sets: ParameterSets) {
-        guard sets.sets.count >= 3, sets.sets.allSatisfy({ !$0.isEmpty }), [1,2,4].contains(sets.nalUnitHeaderLength) else { interrupted(); return }
+        guard sets.sets.count >= 3, sets.sets.allSatisfy({ !$0.isEmpty }), [1,2,4].contains(sets.nalUnitHeaderLength) else { interrupted(clearFormat: true); return }
         guard previous != sets.encoded() || (headless && session == nil) else { return }
         let buffers = sets.sets.map { data -> UnsafeMutablePointer<UInt8> in
             let p = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1,data.count))
@@ -28,26 +51,31 @@ final class VideoDecoder {
         guard CMVideoFormatDescriptionCreateFromHEVCParameterSets(allocator: nil, parameterSetCount: buffers.count,
             parameterSetPointers: buffers.map { UnsafePointer($0) }, parameterSetSizes: sets.sets.map(\.count),
             nalUnitHeaderLength: Int32(sets.nalUnitHeaderLength), extensions: nil, formatDescriptionOut: &desc) == noErr,
-              let desc else { onFailure?(); return }
-        if let session { VTDecompressionSessionInvalidate(session) }; session = nil
-        format = desc; previous = sets.encoded(); waiting = true
-        // A new format also opens recovery: its first keyframe may be lost on a future lane.
+              let desc else { interrupted(clearFormat: true); return }
+        previous = sets.encoded()
+        applyFormat(desc)
+    }
+    func applyFormat(_ desc: CMVideoFormatDescription) {
+        session?.invalidate(); session = nil
+        format = desc; waiting = true
         onFailure?()
         let d = CMVideoFormatDescriptionGetDimensions(desc)
         onSize?(CGSize(width: Int(d.width),height: Int(d.height)))
-        if headless {
-            let status = VTDecompressionSessionCreate(allocator: nil, formatDescription: desc, decoderSpecification: nil,
-                imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary,
-                outputCallback: nil, decompressionSessionOut: &session)
-            if status != noErr { onFailure?() }
-        }
     }
     func blank() { waiting = true }
-    func interrupted() { waiting = true; onFailure?() }
+    func interrupted(clearFormat: Bool = false) {
+        waiting = true
+        if clearFormat { session?.invalidate(); session = nil; format = nil; previous = nil }
+        onFailure?()
+    }
     func enqueue(_ data: Data, keyframe: Bool) {
         guard !data.isEmpty else { interrupted(); return }
         guard let format else { interrupted(); return }
         guard !waiting || keyframe else { return }
+        if headless, session == nil {
+            session = makeSession(format)
+            guard session != nil else { interrupted(); return }
+        }
         waiting = false
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: nil,memoryBlock: nil,blockLength: data.count,
@@ -70,16 +98,14 @@ final class VideoDecoder {
         if !headless, keyframe, !waiting { onPictureBack?() }
         if headless, let session {
             let start = CACurrentMediaTime()
-            var outputError: OSStatus = noErr
-            let status = VTDecompressionSessionDecodeFrame(session,sampleBuffer: sample,flags: [],infoFlagsOut: nil) { [weak self] status, _, image, _, _ in
-                guard status == noErr, let image else { outputError = status; self?.interrupted(); return }
-                if keyframe { self?.onPictureBack?() }
-                self?.onImage?(image, (CACurrentMediaTime()-start)*1000)
+            let result = session.decode(sample)
+            if result.succeeded, let image = result.image {
+                if keyframe { onPictureBack?() }
+                onImage?(image, (CACurrentMediaTime()-start)*1000)
             }
-            VTDecompressionSessionWaitForAsynchronousFrames(session)
-            if status != noErr || outputError != noErr {
-                VTDecompressionSessionInvalidate(session)
-                self.session = nil; previous = nil
+            if !result.succeeded {
+                session.invalidate()
+                self.session = nil
                 interrupted()
             }
         }

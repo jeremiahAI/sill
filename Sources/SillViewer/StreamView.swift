@@ -4,6 +4,7 @@ import SillClientCore
 import StreamProtocol
 
 final class StreamView: NSView, NSTextInputClient {
+    static let willDisconnect = Notification.Name("SillViewerWillDisconnect")
     let client: SillClient
     let video = AVSampleBufferDisplayLayer()
     let decoder = VideoDecoder()
@@ -12,12 +13,16 @@ final class StreamView: NSView, NSTextInputClient {
     private var videoSize = CGSize.zero
     private var cursor = NSCursor.arrow
     private var pointer: CGPoint?
-    private var held = Set<UInt16>()
+    private var keys = ViewerKeys()
+    private var scrolling = false
+    private var stopped = false
     private var pendingTextKey: NSEvent?
     private var composing = false
     private var markedSelection = NSRange(location: 0,length: 0)
     private var marked = NSAttributedString(string: "")
     private let banner = NSTextField(labelWithString: "")
+    private var disconnectObserver: NSObjectProtocol?
+    private var closeObserver: NSObjectProtocol?
     private var focusObserver: NSObjectProtocol?
     private var flushObserver: NSObjectProtocol?
     private var observer: NSObjectProtocol?
@@ -45,14 +50,18 @@ final class StreamView: NSView, NSTextInputClient {
             }
             self.video.enqueue(sample)
         }
-        decoder.onSize = { [weak self] size in self?.videoSize = size; self?.client.reportVideoSize(size); self?.needsLayout = true }
+        decoder.onSize = { [weak self] size in
+            guard let self else { return }
+            self.videoSize = size; self.client.reportVideoSize(size); self.needsLayout = true
+            self.window?.invalidateCursorRects(for: self)
+        }
         decoder.onFailure = { [weak self] in self?.recovery.interrupted(now: ProcessInfo.processInfo.systemUptime) }
         decoder.onPictureBack = { [weak self] in self?.recovery.pictureBack(now: ProcessInfo.processInfo.systemUptime, active: true) }
-        client.onParameterSets = { [weak self] sets in DispatchQueue.main.async { self?.decoder.apply(sets) } }
+        client.onParameterSets = { [weak self] sets in DispatchQueue.main.async { if let self, !self.stopped { self.decoder.apply(sets) } } }
         client.onFrame = { [weak self] data,key in DispatchQueue.main.async {
-            self?.decoder.enqueue(data,keyframe: key)
+            if let self, !self.stopped { self.decoder.enqueue(data,keyframe: key) }
         } }
-        client.onBlank = { [weak self] in DispatchQueue.main.async { self?.video.flushAndRemoveImage(); self?.decoder.blank() } }
+        client.onBlank = { [weak self] in DispatchQueue.main.async { if let self, !self.stopped { self.video.flushAndRemoveImage(); self.decoder.blank() } } }
         client.onCursor = { [weak self] shape in
             guard let self else { return }
             let fallback = NSCursor.arrow
@@ -83,14 +92,21 @@ final class StreamView: NSView, NSTextInputClient {
             if case .askNow = self.recovery.consider(now: now, active: true, streaming: self.client.state.connected && self.client.state.activeSource != .none,
                 wait: KeyframeRecovery.answerWait(worstRttMs: self.client.state.stats?.rttMaxMs)) { self.client.requestKeyframe() }
         }
+        disconnectObserver = NotificationCenter.default.addObserver(forName: Self.willDisconnect,object: client,queue: .main) { [weak self] _ in self?.stop() }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown,.keyUp,.flagsChanged]) { [weak self] event in
             guard let self, self.captureWanted, self.window?.isKeyWindow == true, self.tap == nil else { return event }
             self.keyboard(event); return nil
         }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+    deinit { stop() }
     func stop() {
-        releaseKeys(); removeTap(); recoveryTimer?.invalidate()
+        guard !stopped else { return }
+        stopped = true
+        captureWanted = false
+        releaseKeys(); removeTap(); recoveryTimer?.invalidate(); recoveryTimer = nil
+        if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }; disconnectObserver = nil
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }; closeObserver = nil
         if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }; focusObserver = nil
         if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil
         if let observer { NotificationCenter.default.removeObserver(observer) }; observer = nil
@@ -98,9 +114,19 @@ final class StreamView: NSView, NSTextInputClient {
         client.onFrame = nil; client.onParameterSets = nil; client.onBlank = nil; client.onCursor = nil; client.onPointer = nil
     }
     override func viewDidMoveToWindow() {
-        if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
+        super.viewDidMoveToWindow()
+        if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }; focusObserver = nil
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }; closeObserver = nil
+        guard let window, !stopped else { releaseKeys(); removeTap(); return }
         focusObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,object: window,queue: .main) { [weak self] _ in self?.releaseKeys() }
-        window?.acceptsMouseMovedEvents = true; window?.makeFirstResponder(self)
+        closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,object: window,queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.stop()
+            let client = self.client
+            client.synchronizeInput { _ in client.disconnect() }
+        }
+        window.acceptsMouseMovedEvents = true; window.makeFirstResponder(self)
+        if captureWanted { updateCapture() }
     }
     override func layout() {
         super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true)
@@ -129,7 +155,10 @@ final class StreamView: NSView, NSTextInputClient {
         addTrackingArea(NSTrackingArea(rect: .zero,options: [.activeInKeyWindow,.inVisibleRect,.mouseMoved,.cursorUpdate],owner: self,userInfo: nil))
     }
     override func resetCursorRects() { addCursorRect(ViewerGeometry.rect(in: bounds,video: videoSize),cursor: cursor) }
-    override func cursorUpdate(with event: NSEvent) { cursor.set() }
+    override func cursorUpdate(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        (ViewerGeometry.rect(in: bounds, video: videoSize).contains(pt) ? cursor : NSCursor.arrow).set()
+    }
     private func point(_ event: NSEvent,clamp: Bool = false) -> CGPoint? {
         ViewerGeometry.fraction(convert(event.locationInWindow,from: nil),rect: ViewerGeometry.rect(in: bounds,video: videoSize),clamp: clamp)
     }
@@ -146,33 +175,28 @@ final class StreamView: NSView, NSTextInputClient {
     override func rightMouseDown(with e: NSEvent) { mouse(e,.rightDown) }
     override func rightMouseUp(with e: NSEvent) { mouse(e,.rightUp) }
     override func scrollWheel(with e: NSEvent) {
-        guard let p = point(e), videoSize.width > 0 else { return }
+        guard !e.phase.contains(.mayBegin), let p = point(e, clamp: scrolling), videoSize.width > 0 else { return }
         let rect = ViewerGeometry.rect(in: bounds,video: videoSize)
         let phases = ViewerScroll.boundaries(phase: e.phase.rawValue,momentum: e.momentumPhase.rawValue)
         // A lift and momentum can share one NSEvent: end the fingers before starting momentum.
         let transitioning = phases.contains(.ended) && phases.contains(.momentumBegan)
         if transitioning { client.sendInput(.scrollGesture(.ended,x: p.x,y: p.y)) }
         for phase in phases where phase == .began || phase == .momentumBegan { client.sendInput(.scrollGesture(phase,x: p.x,y: p.y)) }
-        let factor = ScrollDirection.factor(e.hasPreciseScrollingDeltas ? .trackpad : .wheel,reversed: false)
-        client.sendInput(.scroll(x: p.x,y: p.y,dx: e.scrollingDeltaX/rect.width*factor,dy: e.scrollingDeltaY/rect.height*factor))
+        if let delta = ViewerScroll.delta(dx: e.scrollingDeltaX, dy: e.scrollingDeltaY, precise: e.hasPreciseScrollingDeltas, size: rect.size) {
+            client.sendInput(.scroll(x: p.x,y: p.y,dx: delta.x,dy: delta.y))
+        }
+        for phase in phases {
+            scrolling = phase == .began || phase == .momentumBegan
+        }
         for phase in phases where (phase == .ended && !transitioning) || phase == .momentumEnded { client.sendInput(.scrollGesture(phase,x: p.x,y: p.y)) }
     }
     override func keyDown(with e: NSEvent) { keyboard(e) }
     override func keyUp(with e: NSEvent) { keyboard(e) }
     override func flagsChanged(with e: NSEvent) { keyboard(e) }
     func keyboard(_ e: NSEvent) {
+        guard !stopped else { return }
         if captureWanted, e.modifierFlags.contains([.control,.option]) {
             captureWanted = false; captureReleased?(); return
-        }
-        if e.type == .systemDefined {
-            // Apple's auxiliary Mission Control/Launchpad keys arrive as NX_SYSDEFINED.
-            let auxiliary = (e.data1 >> 16) & 0xffff
-            let down = ((e.data1 >> 8) & 0xff) == 0xA
-            if down {
-                if auxiliary == 160 { client.missionControl() }
-                if auxiliary == 131 { client.showApps() }
-            }
-            return
         }
         if e.keyCode == 160 || e.keyCode == 131 {
             if e.type == .keyDown {
@@ -181,41 +205,35 @@ final class StreamView: NSView, NSTextInputClient {
             return
         }
         guard let usage = MacHID.usage(e.keyCode) else { return }
-        let down: Bool
         if e.type == .flagsChanged {
-            let bit = MacHID.modifierBit(usage)
-            down = bit == 1 << 16 ? e.modifierFlags.contains(.capsLock) : !held.contains(usage) && UInt64(e.modifierFlags.rawValue) & bit != 0
-        } else { down = e.type == .keyDown }
+            keys.flagsChanged(usage, flags: UInt64(e.modifierFlags.rawValue), host: .init(rawValue: client.state.hostOS) ?? .macos,
+                              mode: exact ? .exact : .shortcuts).forEach { client.sendInput($0) }
+            return
+        }
+        let down = e.type == .keyDown
         // The text system must see the initial keystroke too: IMEs often start with ASCII.
         if e.type == .keyDown, !e.modifierFlags.contains(.command), !e.modifierFlags.contains(.control),
            hasMarkedText() || e.characters?.unicodeScalars.allSatisfy({ $0.value < 0xF700 || $0.value > 0xF8FF }) == true {
             pendingTextKey = e; composing = hasMarkedText()
             interpretKeyEvents([e]); pendingTextKey = nil; return
         }
-        if !down && !held.contains(usage) && e.type != .flagsChanged { return }
         sendKey(usage, down: down, flags: UInt64(e.modifierFlags.rawValue))
     }
     private func sendKey(_ usage: UInt16, down: Bool, flags: UInt64) {
-        if down { held.insert(usage) } else { held.remove(usage) }
-        let mapped = ShortcutMap.key(usage,modifiers: flags,host: .init(rawValue: client.state.hostOS) ?? .macos,mode: exact ? .exact : .shortcuts)
-        client.sendInput(.key(hidUsage: mapped.usage,down: down,modifiers: mapped.modifiers))
+        keys.key(usage, down: down, flags: flags, host: .init(rawValue: client.state.hostOS) ?? .macos,
+                 mode: exact ? .exact : .shortcuts).forEach { client.sendInput($0) }
     }
     private func releaseKeys() {
-        for usage in held {
-            let mapped = ShortcutMap.key(usage,modifiers: 0,host: .init(rawValue: client.state.hostOS) ?? .macos,mode: exact ? .exact : .shortcuts)
-            client.sendInput(.key(hidUsage: mapped.usage,down: false,modifiers: 0))
-        }
-        held.removeAll()
+        keys.release().forEach { client.sendInput($0) }
     }
     override func resignFirstResponder() -> Bool { releaseKeys(); return super.resignFirstResponder() }
     private func updateCapture() {
         removeTap()
-        guard captureWanted else { releaseKeys(); banner.isHidden = true; return }
+        guard captureWanted, window != nil, !stopped else { releaseKeys(); banner.isHidden = true; return }
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         guard AXIsProcessTrustedWithOptions(options) else { fallback(); return }
         let keyMask = [CGEventType.keyDown,.keyUp,.flagsChanged].reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        let mask = keyMask | (CGEventMask(1) << 14) // NX_SYSDEFINED has no public CGEventType case.
-        tap = CGEvent.tapCreate(tap: .cgSessionEventTap,place: .headInsertEventTap,options: .defaultTap,eventsOfInterest: mask,callback: { _,type,event,info in
+        tap = CGEvent.tapCreate(tap: .cgSessionEventTap,place: .headInsertEventTap,options: .defaultTap,eventsOfInterest: keyMask,callback: { _,type,event,info in
             guard let info else { return Unmanaged.passUnretained(event) }
             let view = Unmanaged<StreamView>.fromOpaque(info).takeUnretainedValue()
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {

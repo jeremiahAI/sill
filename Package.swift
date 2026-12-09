@@ -20,7 +20,7 @@ let package = Package(
     ],
     targets: [
         .testTarget(
-            name: "WireFixtureTests", dependencies: ["StreamProtocol", "SillClientCore"], path: "Tests",
+            name: "WireFixtureTests", dependencies: ["StreamProtocol", "SillClientCore", "SillViewer"], path: "Tests",
             exclude: ["checks", "duorig", "keyrig", "touchrig", "update-harness"],
             sources: ["WireFixtureTests.swift", "ClientCoreTests.swift", "ViewerInputTests.swift"], resources: [.copy("Fixtures/wire")]
         ),

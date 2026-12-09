@@ -1,4 +1,7 @@
 import XCTest
+import Testing
+import AVFoundation
+@testable import SillViewer
 import StreamProtocol
 import SillClientCore
 
@@ -54,8 +57,101 @@ final class ViewerInputTests: XCTestCase {
     func testLanes() {
         for kind in UInt8(0)...UInt8(255) {
             guard let value = StreamMessageKind(rawValue: kind) else { continue }
-            let expected: SillLane = [0,1,44].contains(kind) ? .video : kind == 43 ? .audio : (2...5).contains(kind) ? .bulk : [8,26,27,28].contains(kind) ? .input : .control
+            let expected: SillLane = [0,1,44].contains(kind) ? .video : kind == 43 ? .audio : [3,4,5,34].contains(kind) ? .bulk : [8,26,28,45].contains(kind) ? .input : .control
             XCTAssertEqual(SillLane.routing(value), expected)
         }
     }
+}
+
+@Test func heldKeysKeepSentMapping() {
+    var keys = ViewerKeys()
+    #expect(keys.key(0xE3, down: true, flags: 0, host: .macos, mode: .shortcuts) == [.key(hidUsage: 0xE3, down: true, modifiers: 0)])
+    #expect(keys.key(0xE3, down: false, flags: 0, host: .windows, mode: .shortcuts) == [.key(hidUsage: 0xE3, down: false, modifiers: 0)])
+    _ = keys.key(0xE3, down: true, flags: 0, host: .windows, mode: .shortcuts)
+    #expect(keys.release() == [.key(hidUsage: 0xE0, down: false, modifiers: 0)])
+    #expect(keys.release().isEmpty)
+}
+
+@Test func sideModifiersAfterRelease() {
+    var keys = ViewerKeys()
+    _ = keys.flagsChanged(0xE1, flags: 0x20002, host: .macos, mode: .exact)
+    _ = keys.release()
+    #expect(keys.flagsChanged(0xE5, flags: 0x20006, host: .macos, mode: .exact) == [.key(hidUsage: 0xE5, down: true, modifiers: 0x20000)])
+    #expect(keys.flagsChanged(0xE1, flags: 0x20004, host: .macos, mode: .exact).isEmpty)
+    #expect(keys.flagsChanged(0xE5, flags: 0, host: .macos, mode: .exact) == [.key(hidUsage: 0xE5, down: false, modifiers: 0)])
+    #expect(keys.release().isEmpty)
+}
+
+@Test func capsLockPulsesAcrossFocusLoss() {
+    var keys = ViewerKeys()
+    for flags: UInt64 in [0x10000, 0] {
+        #expect(keys.flagsChanged(57, flags: flags, host: .macos, mode: .exact) == [
+            .key(hidUsage: 57, down: true, modifiers: flags), .key(hidUsage: 57, down: false, modifiers: flags)])
+        #expect(keys.release().isEmpty)
+    }
+}
+
+@Test func modifierMasking() {
+    #expect(ShortcutMap.key(4, modifiers: .max, host: .macos, mode: .exact).modifiers == 0x1F0000)
+    #expect(ShortcutMap.key(4, modifiers: 0x100108, host: .windows, mode: .shortcuts).modifiers == 0x40000)
+}
+
+@Test func scrollScalingAndZeroSuppression() {
+    let size = CGSize(width: 100, height: 200)
+    #expect(ViewerScroll.delta(dx: 0, dy: 0, precise: true, size: size) == nil)
+    #expect(ViewerScroll.delta(dx: 1, dy: -1, precise: false, size: size) == CGPoint(x: 0.2, y: -0.1))
+    #expect(ViewerScroll.delta(dx: 1, dy: -1, precise: true, size: size) == CGPoint(x: 0.01, y: -0.005))
+    #expect(ViewerScroll.boundaries(phase: 32, momentum: 0).isEmpty)
+}
+
+@Test func headlessDecoderRecreatesSessionAfterError() throws {
+    var creations = 0, invalidations = 0, attempts = 0, pictures = 0
+    var image: CVPixelBuffer?
+    #expect(CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_32BGRA, nil, &image) == noErr)
+    let decoder = VideoDecoder(makeSession: { _ in
+        creations += 1
+        return VideoDecoder.Session(decode: { _ in
+            attempts += 1
+            return (attempts > 1, attempts > 1 ? image : nil)
+        }, invalidate: { invalidations += 1 })
+    })
+    decoder.headless = true
+    decoder.onPictureBack = { pictures += 1 }
+    var format: CMVideoFormatDescription?
+    #expect(CMVideoFormatDescriptionCreate(allocator: nil, codecType: kCMVideoCodecType_HEVC, width: 16, height: 16, extensions: nil, formatDescriptionOut: &format) == noErr)
+    decoder.applyFormat(try #require(format))
+    decoder.enqueue(Data([0,0,0,1,1]), keyframe: true)
+    #expect(invalidations == 1)
+    decoder.enqueue(Data([0,0,0,1,1]), keyframe: false)
+    #expect(attempts == 1)
+    decoder.enqueue(Data([0,0,0,1,1]), keyframe: true)
+    #expect(creations == 2 && attempts == 2 && pictures == 1)
+    decoder.apply(ParameterSets(nalUnitHeaderLength: 4, sets: []))
+    #expect(decoder.format == nil)
+}
+
+@Test(arguments: [(UInt16(0xE0), UInt64(0x1)), (0xE1, 0x2), (0xE5, 0x4),
+                  (0xE3, 0x8), (0xE7, 0x10), (0xE2, 0x20), (0xE6, 0x40), (0xE4, 0x2000)])
+func deviceModifierSides(pair: (UInt16, UInt64)) {
+    var keys = ViewerKeys()
+    let (usage, mask) = pair
+    let aggregate = MacHID.modifierBit(usage)
+    #expect(keys.flagsChanged(usage, flags: aggregate | mask, host: .macos, mode: .exact) == [
+        .key(hidUsage: usage, down: true, modifiers: aggregate)])
+    // The other side can keep the aggregate flag set after this side is released.
+    #expect(keys.flagsChanged(usage, flags: aggregate, host: .macos, mode: .exact) == [
+        .key(hidUsage: usage, down: false, modifiers: aggregate)])
+    #expect(keys.release().isEmpty)
+}
+
+@Test func rejectedParameterSetsClearStaleFormat() throws {
+    let decoder = VideoDecoder()
+    var format: CMVideoFormatDescription?
+    #expect(CMVideoFormatDescriptionCreate(allocator: nil, codecType: kCMVideoCodecType_HEVC, width: 16, height: 16, extensions: nil, formatDescriptionOut: &format) == noErr)
+    decoder.applyFormat(try #require(format))
+    var failures = 0
+    decoder.onFailure = { failures += 1 }
+    // Pass the structural checks, but fail CoreMedia's parameter-set parser.
+    decoder.apply(ParameterSets(nalUnitHeaderLength: 4, sets: [Data([1]), Data([2]), Data([3])]))
+    #expect(decoder.format == nil && failures == 1)
 }

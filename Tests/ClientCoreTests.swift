@@ -59,7 +59,7 @@ final class ClientCoreTests: XCTestCase {
             let frame = StreamMessage(kind: kind,timestamp: 0,isKeyframe: false,payload: Data()).serialized()
             link.receive?(try XCTUnwrap(StreamMessage.parseHeader(frame)),Data())
         }
-        XCTAssertEqual(received,[.bulk,.video,.audio,.input,.control])
+        XCTAssertEqual(received,[.control,.video,.audio,.input,.control])
     }
 
     func testHandoverFencesKeepInputOrderWithoutSockets() throws {

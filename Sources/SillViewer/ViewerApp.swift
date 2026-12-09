@@ -58,7 +58,11 @@ struct ViewerRoot: View {
                 }
                 Toggle("Exact keys",isOn: $exact)
                 Toggle("Capture keyboard",isOn: $capture)
-                Button("Disconnect") { capture = false; client.disconnect() }
+                Button("Disconnect") {
+                    capture = false
+                    NotificationCenter.default.post(name: StreamView.willDisconnect, object: client)
+                    client.synchronizeInput { _ in client.disconnect() }
+                }
             } else { Button("Connect to address…") { pairing = true } }
         }
         .sheet(isPresented: $pairing) {
@@ -121,6 +125,9 @@ struct StreamSurface: NSViewRepresentable {
     }
     static func dismantleNSView(_ view: StreamView,coordinator: ()) {
         view.stop()
-        if view.client.state.connected { view.client.disconnect() }
+        if view.client.state.connected {
+            let client = view.client
+            client.synchronizeInput { _ in client.disconnect() }
+        }
     }
 }
