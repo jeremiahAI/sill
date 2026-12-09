@@ -722,14 +722,16 @@ background-task bookkeeping, accessibility and haptics. iOS forwards to the orig
 macOS uses AppKit services and has no haptic feedback. Audio output uses AVAudioEngine on both;
 iOS audio-session handling remains conditional on UIKit.
 
-`SillLink` is the message transport seam with control/input/video/audio lanes, peer fingerprint,
+`SillLink` is the message transport seam with control/input/video/audio/bulk lanes, peer fingerprint,
 ALPN, close and receive callbacks. `NWConnectionLink` is its sole production implementation;
 TCP keeps the same total message order and exact framing across lanes. Connection establishment
 and route discovery still use Network.framework. SessionLink's fences and uplink ledger remain
 above the seam. A socket-free test transport verifies the ordering rules.
 
 Run `swift build --target SillClientCore`, `swift build`, and `swift test`. The package tests load
-`Tests/Fixtures/wire`: each `.hex` is one complete 14-byte-header frame (timestamp zero), and its
-`.json` is the decoded payload. Object keys are sorted for fixtures only; production JSON key order
-is unspecified. `macinfo_os` contains a real signature and an OS field inside the signed info bytes.
-These fixtures contain a disposable test identity only, never a production identity.
+`Tests/Fixtures/wire`: eleven canonical `.hex`/`.json` pairs plus their README. Each hex file is a
+complete 14-byte-header frame, timestamp 1765300000.5. JSON files contain metadata and a parsed
+payload or decoded binary fields. Header bytes are exact; JSON key order is unspecified. Kind 18
+verifies the signature over its original info bytes with the disposable test key, including `os`.
+No production identity is included. See [Sill Viewer](SILL-VIEWER.md) for the native Mac viewer,
+its bundle script, keyboard capture, and headless VTDecompressionSession test mode.

@@ -1,0 +1,103 @@
+import Foundation
+import CoreImage
+import ImageIO
+import UniformTypeIdentifiers
+import QuartzCore
+import SillClientCore
+import StreamProtocol
+
+/// Script format: [{"delay":0.1,"event":{"key":{"hidUsage":6,"down":true,"modifiers":1048576}}}].
+/// Delays are seconds since the preceding event; events are exact InputEvent wire JSON.
+enum Headless {
+    struct Step: Decodable { let delay: Double; let event: InputEvent }
+    static func run() {
+        let summaryFD = dup(STDOUT_FILENO)
+        dup2(STDERR_FILENO, STDOUT_FILENO)
+        do { try execute(summaryFD: summaryFD); close(summaryFD) } catch {
+            FileHandle.standardError.write(Data("SillViewer test: \(error)\n".utf8)); exit(1)
+        }
+    }
+    private static func execute(summaryFD: Int32) throws {
+        let args = Array(CommandLine.arguments.dropFirst(2))
+        func value(_ flag: String) -> String? { guard let i = args.firstIndex(of: flag), i+1 < args.count else { return nil }; return args[i+1] }
+        guard let host = value("--host") else { throw Failure("--host is required") }
+        let target = Int(value("--frames") ?? "60") ?? 0
+        let seconds = Double(value("--seconds") ?? "20") ?? 0
+        guard target > 0, seconds.isFinite, seconds > 0 else { throw Failure("positive --frames and --seconds required") }
+        _ = try AddressParser.parse(host).get()
+        let source: StreamSource
+        let raw = value("--source") ?? "desktop"
+        if raw == "desktop" { source = .desktop }
+        else if raw.hasPrefix("window:"), let id = UInt32(raw.dropFirst(7)) { source = .window(id) }
+        else { throw Failure("source must be desktop or window:<id>") }
+        let script = try value("--script").map { try JSONDecoder().decode([Step].self,from: Data(contentsOf: URL(fileURLWithPath: $0))) } ?? []
+        guard script.allSatisfy({ $0.delay.isFinite && $0.delay >= 0 }) else { throw Failure("script delays must be finite and nonnegative") }
+        let client = SillClient()
+        let decoder = VideoDecoder(); decoder.headless = true
+        let start = CACurrentMediaTime()
+        var connected: Double?, first: Double?, lastFrameAt: Double?, frameCount = 0
+        var durations: [Double] = [], last: CVPixelBuffer?
+        var requested = false, scriptIndex = 0
+        var inputFenceStarted = false
+        var inputFenceComplete = false
+        var measuredRTT: Double?
+        var inputFenceFailed = false
+        var nextEvent: Double = 0
+        var recovery = KeyframeRecovery()
+        decoder.onFailure = { recovery.interrupted(now: ProcessInfo.processInfo.systemUptime) }
+        decoder.onPictureBack = { recovery.pictureBack(now: ProcessInfo.processInfo.systemUptime,active: true) }
+        decoder.onSize = { [weak client] in client?.reportVideoSize($0) }
+        decoder.onImage = { image,ms in
+            // WaitForAsynchronousFrames joins this callback before the main loop reads these values.
+            if first == nil { first = (CACurrentMediaTime()-start)*1000 }
+            lastFrameAt = CACurrentMediaTime()
+            last = image; frameCount += 1; durations.append(ms)
+        }
+        client.onParameterSets = { sets in DispatchQueue.main.async { decoder.apply(sets) } }
+        client.onFrame = { data,key in DispatchQueue.main.async { decoder.enqueue(data,keyframe: key) } }
+        if let code = value("--code") { client.pair(code: code,address: host) }
+        else { try client.connect(address: host) }
+        while CACurrentMediaTime()-start < seconds {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
+            let now = CACurrentMediaTime()
+            if case .failed(let message) = client.state.pairing { throw Failure(message) }
+            if client.state.connected && !requested {
+                connected = (now-start)*1000; requested = true
+                client.sendViewport(Viewport(width: 1280,height: 720,scale: nil,localCursor: true,fps: 60))
+                client.selectSource(source)
+                nextEvent = now + (script.first?.delay ?? 0)
+            }
+            if requested && scriptIndex < script.count && now >= nextEvent {
+                client.sendInput(script[scriptIndex].event); scriptIndex += 1
+                if scriptIndex < script.count { nextEvent = now + script[scriptIndex].delay }
+            }
+            if case .askNow = recovery.consider(now: ProcessInfo.processInfo.systemUptime,active: true,streaming: requested,
+                wait: KeyframeRecovery.answerWait(worstRttMs: client.state.stats?.rttMaxMs)) { client.requestKeyframe() }
+            if requested && scriptIndex == script.count && !inputFenceStarted {
+                inputFenceStarted = true
+                let sent = CACurrentMediaTime()
+                client.synchronizeInput { ok in
+                    inputFenceComplete = ok; inputFenceFailed = !ok
+                    if ok { measuredRTT = (CACurrentMediaTime()-sent)*1000 }
+                }
+            }
+            if inputFenceFailed { throw Failure("input receipt fence timed out") }
+            if frameCount >= target && scriptIndex == script.count && inputFenceComplete { break }
+        }
+        defer { client.disconnect() }
+        guard let connected, let first, frameCount >= target, scriptIndex == script.count, inputFenceComplete, let last else { throw Failure("timed out: \(frameCount)/\(target) frames, \(scriptIndex)/\(script.count) inputs") }
+        if let path = value("--png") {
+            let ci = CIImage(cvPixelBuffer: last)
+            guard let image = CIContext().createCGImage(ci,from: ci.extent),
+                  let output = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL,UTType.png.identifier as CFString,1,nil) else { throw Failure("cannot write PNG") }
+            CGImageDestinationAddImage(output,image,nil)
+            guard CGImageDestinationFinalize(output) else { throw Failure("PNG write failed") }
+        }
+        let sorted = durations.sorted()
+        func percentile(_ p: Double) -> Double { sorted[min(sorted.count-1,Int(Double(sorted.count-1)*p))] }
+        let elapsed = max(0.001,(lastFrameAt ?? start)-start-first/1000)
+        let summary = String(format: "connected_ms=%.1f first_frame_ms=%.1f frames=%d fps=%.1f decode_ms_p50=%.2f decode_ms_p95=%.2f rtt_ms=%.2f bytes=%lld",connected,first,frameCount,Double(max(0,frameCount-1))/elapsed,percentile(0.5),percentile(0.95),measuredRTT ?? Double(client.state.stats?.rttMs ?? -1),Int64(client.receivedBytes))
+        FileHandle(fileDescriptor: summaryFD,closeOnDealloc: false).write(Data((summary+"\n").utf8))
+    }
+    struct Failure: Error, CustomStringConvertible { let description: String; init(_ text: String) { description = text } }
+}

@@ -210,7 +210,7 @@ import StreamProtocol
     private func handLocked(_ data: Data, _ lane: UplinkLedger.Lane, to c: NWConnection) {
         let bytes = data.count
         let epoch = ledger.handed(bytes, lane, to: ObjectIdentifier(c))
-        let sillLane: SillLane = Self.isInput(data) ? .input : .control
+        let sillLane: SillLane = StreamMessage.parseHeader(data).map { SillLane.routing($0.kind) } ?? .control
         makeTransport(c).sendFramed(data, lane: sillLane) { [weak self] _ in self?.taken(bytes, lane, epoch: epoch) }
     }
 

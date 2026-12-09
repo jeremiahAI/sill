@@ -4,8 +4,21 @@ import Network
 import StreamProtocol
 #endif
 
-/// Logical lanes. TCP preserves one total order across all four; future transports may separate them.
-public enum SillLane: Sendable { case control, input, video, audio }
+/// Ordering is guaranteed only within a lane. TCP is currently the only implementation.
+/// Future QUIC generation 2 datagram transports may lose whole video/audio messages.
+/// Decoders must recover through keyframeRequest rather than assuming every frame arrives.
+public enum SillLane: Sendable, CaseIterable {
+    case control, input, video, audio, bulk
+    public static func routing(_ kind: StreamMessageKind) -> SillLane {
+        switch kind.rawValue {
+        case 0, 1, 44: return .video
+        case 43: return .audio
+        case 2...5: return .bulk
+        case 8, 26...28: return .input
+        default: return .control
+        }
+    }
+}
 
 public enum SillLinkEnd {
     case closed(Error?)
@@ -25,6 +38,14 @@ public protocol SillLink: AnyObject {
 }
 
 public extension SillLink {
+    /// A receiving adapter for transports whose readers deliver independent logical lanes.
+    func messagesByLane(stillReads: @escaping () -> Bool, onBytes: @escaping (Int) -> Void,
+                        onMessage: @escaping (SillLane, StreamHeader, Data) -> Void,
+                        onEnd: @escaping (SillLinkEnd) -> Void) {
+        messages(stillReads: stillReads, onBytes: onBytes,
+                 onMessage: { header, data in onMessage(SillLane.routing(header.kind), header, data) }, onEnd: onEnd)
+    }
+
     /// Preserves already-stamped messages queued during a connection hand-over.
     func sendFramed(_ data: Data, lane: SillLane, completion: @escaping (Error?) -> Void) {
         guard let header = StreamMessage.parseHeader(data), data.count == StreamMessage.headerLength + header.payloadLength else {

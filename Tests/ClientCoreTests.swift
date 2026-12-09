@@ -42,13 +42,24 @@ final class ClientCoreTests: XCTestCase {
         link.sendFramed(bytes, lane: .input, completion: { XCTAssertNil($0) })
         XCTAssertEqual(recording.sent.first?.0, bytes)
         XCTAssertEqual(recording.sent.first?.1, .input)
-        for lane in [SillLane.control, .input, .video, .audio] { link.send(.ping, payload: Data([1]), lane: lane) }
-        XCTAssertEqual(recording.sent.map(\.1), [.input, .control, .input, .video, .audio])
+        for lane in SillLane.allCases { link.send(.ping, payload: Data([1]), lane: lane) }
+        XCTAssertEqual(recording.sent.map(\.1), [.input, .control, .input, .video, .audio, .bulk])
         XCTAssertEqual(link.alpn, "sill/1")
         XCTAssertEqual(link.peerFingerprint?.count, 32)
         link.close(reason: "finished")
         XCTAssertEqual(recording.closeReason, "finished")
         recording.finishSends()
+    }
+
+    func testReceiveRouting() throws {
+        let link = RecordingLink()
+        var received: [SillLane] = []
+        link.messagesByLane(stillReads: { true }, onBytes: { _ in }, onMessage: { lane,_,_ in received.append(lane) }, onEnd: { _ in })
+        for kind in [StreamMessageKind.windowList,.frame,.audio,.input,.hello] {
+            let frame = StreamMessage(kind: kind,timestamp: 0,isKeyframe: false,payload: Data()).serialized()
+            link.receive?(try XCTUnwrap(StreamMessage.parseHeader(frame)),Data())
+        }
+        XCTAssertEqual(received,[.bulk,.video,.audio,.input,.control])
     }
 
     func testHandoverFencesKeepInputOrderWithoutSockets() throws {

@@ -846,6 +846,11 @@ extension StreamClient {
     /// shown in the panel's Away from home group and never saved: a Mac's kind 18 replayed on
     /// another Mac's connection names nothing, renames nothing, and makes nothing "Paired".
     public func receiveMacInfo(_ signed: SignedMacInfo, endpoint: NWEndpoint?, connectionKey: Data?) {
+        if let excludedHostID, signed.verified()?.info.macID == excludedHostID {
+            disconnect()
+            status = "This Mac’s host is hidden. Use --allow-self to connect."
+            return
+        }
         if macInfoAt == nil { macInfoAt = Date() }
         guard let (info, fingerprint) = signed.verified(),
               DiscoveryPolicy.macInfoNamesSession(signer: fingerprint, connectionKey: connectionKey) else {

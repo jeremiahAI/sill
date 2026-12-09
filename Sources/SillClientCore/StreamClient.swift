@@ -361,6 +361,14 @@ import StreamProtocol
     private let pointerFeed = PointerFeed()
     /// Where the sprite's tip goes, a fraction of the video frame, or nil to hide it: the display
     /// view's `setPointer`, set by `StreamView.wirePointer`. Up to 120 times a second. Main thread.
+    private let receivedLock = NSLock()
+    private var byteCount = 0
+    private var inputFenceReplies: [Data: (Bool) -> Void] = [:]
+    public var receivedBytes: Int { receivedLock.lock(); defer { receivedLock.unlock() }; return byteCount }
+    private func countReceived(_ bytes: Int) { receivedLock.lock(); byteCount += bytes; receivedLock.unlock() }
+    // Optional native viewer policy; nil preserves existing iOS discovery behavior.
+    public var excludedHostID: String?
+    public var excludedRecognitionKey: Data?
     public var onPointerChange: ((CGPoint?) -> Void)?
     /// Something that may move the Mac's caret is about to go to the Mac: a click or a key going down
     /// (TextInputRules.movesCaret), whichever view sent it, a pick, a launch, a window's button, a menu
@@ -1901,6 +1909,8 @@ import StreamProtocol
             let wifi = DiscoveryPolicy.wifiInterface(direct: row.direct, interfaces: seen.policy)
             let read = records[seen.key]
             let macID = SavedMacs.recognize(tag: read?.tag, in: savedMacs) ?? seen.stands
+            if let excludedHostID, macID == excludedHostID { return nil }
+            if let key = excludedRecognitionKey, let tag = read?.tag, RecognitionTag.matches(tag, recognitionKey: key) { return nil }
             let carriesTag = !(read?.tag ?? "").isEmpty
             let named = DiscoveryPolicy.rowMac(tagged: macID, carriesTag: carriesTag, name: row.name, saved: byName)
             let savedByName = named?.tagNamed == false ? named?.macID : nil
@@ -4494,6 +4504,24 @@ import StreamProtocol
         queue.async { [weak self] in self?.send(kind, payload) }
     }
 
+    /// TCP-only receipt fence for automation: the host has read all preceding input before
+    /// echoing this ping. Future transports must provide an explicit cross-lane barrier instead.
+    public func synchronizeInput(completion: @escaping (Bool) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { DispatchQueue.main.async { completion(false) }; return }
+            self.flushPendingMove()
+            var stamp = CACurrentMediaTime().bitPattern.bigEndian
+            let token = withUnsafeBytes(of: &stamp) { Data($0) }
+            self.inputFenceReplies[token] = completion
+            self.send(.ping, token)
+            self.queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                if let reply = self?.inputFenceReplies.removeValue(forKey: token) {
+                    DispatchQueue.main.async { reply(false) }
+                }
+            }
+        }
+    }
+
     // MARK: - The pointer (docs/pointer-visibility-plan.md §7.3)
     //
     // Who moved the Mac's pointer last decides what the one sprite shows: the Mac (its own mouse, an
@@ -4721,10 +4749,10 @@ import StreamProtocol
     /// (`lastReceivedAt`), so a large message crossing a slow path keeps its session alive. On
     /// `queue`.
     private func startReading(_ c: NWConnection) {
-        link.transport(for: c).messages(
+        link.transport(for: c).messagesByLane(
                       stillReads: { [weak self] in self?.link.reads(c) ?? false },
-                      onBytes: { [weak self] _ in self?.lastReceivedAt = CACurrentMediaTime() },
-                      onMessage: { [weak self] header, data in self?.deliver(header, data, from: c) },
+                      onBytes: { [weak self] bytes in self?.lastReceivedAt = CACurrentMediaTime(); self?.countReceived(bytes) },
+                      onMessage: { [weak self] _, header, data in self?.deliver(header, data, from: c) },
                       onEnd: { [weak self] end in self?.readingEnded(c, end) })
     }
 
@@ -4973,6 +5001,7 @@ import StreamProtocol
                 self.receiveSettings(state)
             }
         case .pong:
+            if let reply = inputFenceReplies.removeValue(forKey: data) { DispatchQueue.main.async { reply(true) } }
             // A Paste's receipt (StreamClient+Clipboard): its own random payload, not a time.
             if data.count == ClipboardPolicy.receiptLength {
                 DispatchQueue.main.async { self.clipboardReceiptCame(data) }

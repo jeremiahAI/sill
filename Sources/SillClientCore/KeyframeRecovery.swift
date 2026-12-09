@@ -29,7 +29,7 @@ import Foundation
 ///
 /// Pure: the client feeds it the view's events and the clock (`ProcessInfo.systemUptime`, seconds).
 /// Main thread (StreamClient). `Tests/checks/keyframe-recovery` checks this file alone.
-@_spi(iOSApp) public struct KeyframeRecovery {
+public struct KeyframeRecovery {
     /// The least time between two asks.
     public static let spacing: TimeInterval = 2
     /// The most, for a picture that fails again right after each keyframe, or a Mac that never answers.

@@ -12,6 +12,7 @@ let package = Package(
         .library(name: "SillAudio", targets: ["SillAudio"]),
         // The CLI keeps the product name SillHost, so `swift run -c release SillHost …` and
         // .build/release/SillHost are what they always were.
+        .executable(name: "SillViewer", targets: ["SillViewer"]),
         .executable(name: "SillHost", targets: ["SillHostCLI"]),
         // Sill.app's executable. Scripts/make-app.sh wraps it into the bundle and signs it.
         .executable(name: "SillMenuBar", targets: ["SillMenuBar"]),
@@ -21,8 +22,9 @@ let package = Package(
         .testTarget(
             name: "WireFixtureTests", dependencies: ["StreamProtocol", "SillClientCore"], path: "Tests",
             exclude: ["checks", "duorig", "keyrig", "touchrig", "update-harness"],
-            sources: ["WireFixtureTests.swift", "ClientCoreTests.swift"], resources: [.copy("Fixtures/wire")]
+            sources: ["WireFixtureTests.swift", "ClientCoreTests.swift", "ViewerInputTests.swift"], resources: [.copy("Fixtures/wire")]
         ),
+        .executableTarget(name: "SillViewer", dependencies: ["SillClientCore", "StreamProtocol"]),
         .target(name: "StreamProtocol"),
         .target(name: "SillClientCore", dependencies: ["StreamProtocol", "SillAudio"]),
         // AudioToolbox and Foundation only, and nothing of the wire, so the checks and the sound's

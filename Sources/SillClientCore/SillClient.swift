@@ -1,3 +1,6 @@
+import LocalAuthentication
+import Security
+import Network
 import Combine
 import Foundation
 import StreamProtocol
@@ -35,17 +38,51 @@ public final class SillClient: ObservableObject {
         public let hostInfo: MacInfo?
         public let hostOS: String
         public let pairing: Pairing
+        public let pairingHost: String?
         public let stats: Stats?
     }
 
     @Published public private(set) var state: State
     private let client: StreamClient
+    private static var allowSelf: Bool {
+        CommandLine.arguments.contains("--allow-self") || UserDefaults.standard.bool(forKey: "AllowSelf")
+    }
+    /// Read only: never creates or changes the host's identity, and never prompts for its key.
+    private static let localHost: (id: String?, recognition: Data?) = {
+        #if os(macOS)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        var key: CFTypeRef?
+        let query: [String: Any] = [kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: Data("me.saffer.sill.remote.host-key".utf8),
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecReturnRef as String: true, kSecUseAuthenticationContext as String: context]
+        var id: String?
+        if SecItemCopyMatching(query as CFDictionary, &key) == errSecSuccess, let key,
+           CFGetTypeID(key) == SecKeyGetTypeID(), let fingerprint = SPKI.fingerprint(of: key as! SecKey) {
+            id = MacID.make(fingerprint: fingerprint)
+        }
+        var recognition: CFTypeRef?
+        let password: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "me.saffer.sill.remote", kSecAttrAccount as String: "recognition-key",
+            kSecReturnData as String: true, kSecUseAuthenticationContext as String: context]
+        _ = SecItemCopyMatching(password as CFDictionary, &recognition)
+        return (id, recognition as? Data)
+        #else
+        return (nil,nil)
+        #endif
+    }()
     private let reporter = ClientStatsReporter()
     private var subscription: AnyCancellable?
 
     public init() {
         let client = StreamClient()
         self.client = client
+        if !Self.allowSelf {
+            client.excludedHostID = Self.localHost.id
+            client.excludedRecognitionKey = Self.localHost.recognition
+        }
         state = Self.snapshot(client)
         // Finish the optional renderer's lazy installation before callers attach their frame callbacks.
         _ = client.display
@@ -82,15 +119,57 @@ public final class SillClient: ObservableObject {
         } else { client.connectRemotely(macID) }
     }
     public func pair(code: String, address: String) { client.pairTyped(code: code, address: address, overlay: false) }
-    public func pair(link: PairLink) { client.pair(link: link, overlay: false) }
+    public func pair(link: PairLink) {
+        if client.homeAsk?.phase == .shown { client.pairLinkAtHome(link, overlay: false, scanned: false) }
+        else { client.pair(link: link, overlay: false) }
+    }
+    public func pairHome(code: String) { client.pairHome(code: code) }
     public func cancelPairing() { client.cancelPairing() }
     public func disconnect() { client.disconnect() }
     public func selectSource(_ source: StreamSource) { client.select(source) }
+    public func synchronizeInput(completion: @escaping (Bool) -> Void) { client.synchronizeInput(completion: completion) }
     /// Modifier bits are exact wire flags; the native UI maps host-specific shortcuts before calling.
     public func sendInput(_ input: InputEvent) { client.sendInput(input) }
     public func sendViewport(_ viewport: Viewport) { client.sendViewport(viewport) }
     public func changeSettings(_ change: HostSettingsChange) { client.changeSettings(change) }
     public func setSoundMuted(_ muted: Bool) { client.setSoundMuted(muted) }
+
+    public func connect(address raw: String) throws {
+        let address = try AddressParser.parse(raw).get()
+        _ = client.connect(to: .hostPort(host: .init(address.host), port: .init(rawValue: UInt16(address.port ?? 7455))!), name: raw, trust: (address.port ?? 7455) == 7455 ? .open(seen: nil) : .plain)
+    }
+    public func reportVideoSize(_ size: CGSize) { client.videoSize = size; client.pointerFrameChanged(); client.renderPointer() }
+    public var receivedBytes: Int { client.receivedBytes }
+    /// Hardware Mission Control/Apps keys use the same capability-gated host actions as iOS gestures.
+    public func missionControl() { _ = client.sendGesture(.swipeUp, fingers: 3) }
+    public func showApps() { _ = client.sendGesture(.pinch, fingers: 4) }
+    public func nextDisplay() { client.tapDesktop() }
+    public func requestKeyframe() { client.sendKeyframeRequest() }
+    public var onPointer: ((CGPoint?) -> Void)? {
+        get { client.onPointerChange }
+        set { client.onPointerChange = newValue; client.renderPointer() }
+    }
+    public struct Cursor {
+        public let imageData: Data
+        public let hotspot: CGPoint
+        public let size: CGSize
+    }
+    public var onCursor: ((Cursor?) -> Void)? {
+        didSet {
+            client.onCursorShapeChange = { [weak self] shape in
+                self?.onCursor?(shape.map { Cursor(imageData: Self.cursorData($0.image), hotspot: $0.hotspot, size: $0.size) })
+            }
+            client.onCursorShapeChange?(client.cursorShape)
+        }
+    }
+    private static func cursorData(_ image: Platform.Image) -> Data {
+        #if canImport(UIKit)
+        return image.pngData() ?? Data()
+        #else
+        return image.tiffRepresentation ?? Data()
+        #endif
+    }
+    public var savedHosts: [(id: String, name: String)] { client.savedMacs.filter { Self.allowSelf || $0.macID != Self.localHost.id }.map { ($0.macID, $0.name) } }
 
     private static func snapshot(_ c: StreamClient) -> State {
         let pairing: Pairing
@@ -103,9 +182,9 @@ public final class SillClient: ObservableObject {
         let stats = c.linkStats.map { Stats(fps: $0.fps, frameAgeMs: $0.frameAge?.median, rttMs: $0.rtt?.median,
             frameAgeMaxMs: $0.frameAge?.max, rttMaxMs: $0.rtt?.max, audioBehindMs: $0.soundBehindMs, audioLate: $0.soundLate) }
         return State(status: c.status, connected: c.connected,
-                     hosts: c.macs.map { Host(id: $0.id, name: $0.name, savedID: $0.savedID, route: $0.route.rawValue) },
+                     hosts: c.macs.filter { c.excludedHostID == nil || $0.savedID != c.excludedHostID }.map { Host(id: $0.id, name: $0.name, savedID: $0.savedID, route: $0.route.rawValue) },
                      windows: c.windows, apps: c.apps, activeSource: c.active, videoSize: c.videoSize,
                      hostSettings: c.settings.host, hostInfo: c.macInfo,
-                     hostOS: c.macInfo?.os ?? c.settings.host?.os ?? "macos", pairing: pairing, stats: stats)
+                     hostOS: c.macInfo?.os ?? c.settings.host?.os ?? "macos", pairing: pairing, pairingHost: c.homeAsk?.name, stats: stats)
     }
 }
