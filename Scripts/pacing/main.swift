@@ -93,6 +93,27 @@ final class FakeEncoder {
     private let lock = NSLock()
     private var forced = true
     private var sinceKey = 0
+    #if LTR_RECOVERY
+    private var refresh = false
+    private var mode: EncoderMode.Mode = .normal
+    private var epoch = UUID()
+    private var token: Int64 = 0
+    private var output: RecoveryPolicy.Frame?
+    private var lastAck: Int64?
+    func setMode(_ mode: EncoderMode.Mode) {
+        lock.lock(); defer { lock.unlock() }
+        self.mode = mode; epoch = UUID(); token = 0; lastAck = nil; forced = true; refresh = false
+    }
+    func requestRefresh() { lock.lock(); refresh = true; lock.unlock() }
+    var hasRequest: Bool { lock.lock(); defer { lock.unlock() }; return forced || refresh }
+    var metadata: RecoveryPolicy.Frame? { lock.lock(); defer { lock.unlock() }; return output }
+    func acknowledge(_ value: Int64, epoch: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        guard self.epoch == epoch else { return }
+        lastAck = value
+        Stats.shared.bump("hx.ack")
+    }
+    #endif
     var kf: Int
     var delta: Int
     init(kf: Int, delta: Int) { self.kf = kf; self.delta = delta }
@@ -103,6 +124,15 @@ final class FakeEncoder {
         lock.lock(); defer { lock.unlock() }
         let key = forced || sinceKey >= Int(Double(fps) * gop)
         if key { forced = false; sinceKey = 0 } else { sinceKey += 1 }
+        #if LTR_RECOVERY
+        // TEST ONLY: the fake never discards a reference. This exercises send/ack admission,
+        // not a decoder's ability to reconstruct HEVC from an acknowledged LTR.
+        let recovery = refresh && !key && mode == .lowLatency
+        output = RecoveryPolicy.Frame(epoch: epoch, mode: mode, token: mode == .lowLatency ? token : nil, recovery: recovery)
+        token += 1
+        refresh = false
+        if recovery { Stats.shared.bump("hx.refresh") }
+        #endif
         return (key, key ? kf : delta)
     }
     /// Capture queue, while the window is still: whether a keyframe was asked for (the last frame is
@@ -120,6 +150,25 @@ let server = try StreamServer(advertise: false)
 let psPayload = ParameterSets(nalUnitHeaderLength: 4, sets: [Data(count: 24), Data(count: 40), Data(count: 8)]).encoded()
 
 server.onKeyframeNeeded = { Stats.shared.bump("hx.ask"); encoder.requestKeyframe() }
+#if LTR_RECOVERY
+let encoderSetting = EncoderMode.Setting(rawValue: value("--encoder", "normal"))!
+encoder.setMode(server.configureEncoder(setting: encoderSetting, available: true))
+server.onRefreshNeeded = { encoder.requestRefresh() }
+server.onEncoderModeNeeded = { mode, done in encoder.setMode(mode); done(true, false) }
+#endif
+
+func broadcastFrame(key: Bool, size: Int, now: TimeInterval) {
+    if key { server.broadcast(StreamMessage(kind: .parameterSets, timestamp: now, isKeyframe: true, payload: psPayload)) }
+    let frame = StreamMessage(kind: .frame, timestamp: now, isKeyframe: key, payload: Data(count: size))
+    #if LTR_RECOVERY
+    let metadata = encoder.metadata
+    server.broadcast(frame, recovery: metadata) { token in
+        if let metadata { encoder.acknowledge(token, epoch: metadata.epoch) }
+    }
+    #else
+    server.broadcast(frame)
+    #endif
+}
 #if LINK_JUDGE
 server.onClientLinkChanged = { _, v in
     let suggestion = LinkJudge.suggestion(carriedKbps: v.carriedKbps, bitrate: linkBitrate, fps: fps, captureScale: 1)
@@ -265,14 +314,19 @@ frameTimer.setEventHandler {
             print(String(format: "Still: for %g s after the frame of %.3f", spell.d, lastFrameStamp))
         }
         // A keyframe asked for while still: the last frame again, once still for 50 ms.
+        #if LTR_RECOVERY
+        guard t - stillSince! >= 0.05, encoder.hasRequest else { return }
+        let (key, size) = encoder.next()
+        #else
         guard t - stillSince! >= 0.05, encoder.stillKeyframe() else { return }
+        let (key, size) = (true, encoder.kf)
+        #endif
         let now = Date().timeIntervalSince1970
         Stats.shared.bump("enc.out")
-        Stats.shared.bump("hx.key")
-        server.broadcast(StreamMessage(kind: .parameterSets, timestamp: now, isKeyframe: true, payload: psPayload))
-        server.broadcast(StreamMessage(kind: .frame, timestamp: now, isKeyframe: true, payload: Data(count: encoder.kf)))
+        if key { Stats.shared.bump("hx.key") }
+        broadcastFrame(key: key, size: size, now: now)
         lastFrameStamp = now
-        print("Still: the last frame again as a keyframe")
+        print("Still: the last frame again as a \(key ? "keyframe" : "recovery frame")")
         return
     }
     if stillSince != nil { stillSince = nil; print("Moving again") }
@@ -281,8 +335,7 @@ frameTimer.setEventHandler {
     Stats.shared.bump("cap.complete")
     Stats.shared.bump("enc.out")
     let now = Date().timeIntervalSince1970
-    if key { server.broadcast(StreamMessage(kind: .parameterSets, timestamp: now, isKeyframe: true, payload: psPayload)) }
-    server.broadcast(StreamMessage(kind: .frame, timestamp: now, isKeyframe: key, payload: Data(count: size)))
+    broadcastFrame(key: key, size: size, now: now)
     lastFrameStamp = now
     if key, restartDue == nil, let r = nextRestarts.first, t >= r.t {
         nextRestarts.removeFirst()

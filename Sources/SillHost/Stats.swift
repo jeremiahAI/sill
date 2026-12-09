@@ -25,6 +25,12 @@ package final class Stats {
     private var counts: [String: Int] = [:]
     private var clients = 0
     private var windows = 0
+    private var lowLatency = false
+    /// A gauge, omitted entirely while normal so default stdout stays unchanged.
+    var encoderLowLatency: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return lowLatency }
+        set { lock.lock(); lowLatency = newValue; lock.unlock() }
+    }
     /// Set by a quiet tick: the next bump (or client) must wake the 1 s timer. Keeps `bump` to one
     /// extra bool check on the hot path.
     private var armed = false
@@ -95,7 +101,8 @@ package final class Stats {
 
     private func tick() {
         lock.lock()
-        let snapshot = counts
+        var snapshot = counts
+        if lowLatency { snapshot["enc.mode"] = 1 }
         counts = [:]
         let clients = self.clients, windows = self.windows
         let quiet = snapshot.isEmpty && clients == 0

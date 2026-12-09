@@ -63,6 +63,8 @@ final class HEVCEncoder {
 
     /// Called on VideoToolbox's callback thread with one access unit (length-prefixed NALs).
     var onEncoded: ((_ data: Data, _ isKeyframe: Bool, _ parameterSets: ParameterSets?) -> Void)?
+    /// The stream's callback, with session-scoped LTR metadata. Probes keep using `onEncoded`.
+    var onOutput: ((Data, Bool, ParameterSets?, RecoveryPolicy.Frame) -> Void)?
     /// The session stopped returning frames. Called once, on the watchdog's queue. The encoder is
     /// dead afterwards: it drops every further frame.
     var onHung: (() -> Void)?
@@ -100,6 +102,19 @@ final class HEVCEncoder {
     private var slowState: EncoderSlowState?
     /// A new session, made and prepared, that the next frame handed over goes into.
     private var replacement: VTCompressionSession?
+    private var replacementMode: EncoderMode.Mode?
+    private var replacementDone: ((Bool) -> Void)?
+    /// Under `lock`: a low-latency session of this stream's size could not be made.
+    private var lowLatencyFailedLocked = false
+    var lowLatencyFailed: Bool { lock.lock(); defer { lock.unlock() }; return lowLatencyFailedLocked }
+    private var makingMode = false
+    private var mode: EncoderMode.Mode
+    private var epoch = UUID()
+    private var acknowledgedToken: Int64?
+    private var refreshRequested = false
+    private var refreshRetries = 0
+    private var fakeToken: Int64 = 0
+    private let fakeLTR: Bool
 
     private let encodeQueue = DispatchQueue(label: "sill.encode", qos: .userInteractive)
     /// The watchdog must not share `encodeQueue`: when VideoToolbox hangs, it hangs *inside*
@@ -124,7 +139,7 @@ final class HEVCEncoder {
     }()
 
     init(width: Int, height: Int, fps: Int, bitrate: Int, prioritizeSpeed: Bool, software: Bool = false,
-         quiet: Bool = false) throws {
+         quiet: Bool = false, mode: EncoderMode.Mode = .normal, fakeLTR: Bool = false) throws {
         self.width = width
         self.height = height
         self.software = software
@@ -132,10 +147,12 @@ final class HEVCEncoder {
         self.fps = fps
         self.bitrate = bitrate
         self.prioritizeSpeed = prioritizeSpeed
+        self.fakeLTR = software && fakeLTR
+        self.mode = software && !fakeLTR ? .normal : mode
         Self.serialLock.lock(); Self.lastSerial += 1; serial = Self.lastSerial; Self.serialLock.unlock()
         session = try Self.makeSession(width: width, height: height, fps: fps, bitrate: bitrate, prioritizeSpeed: prioritizeSpeed,
-                                       software: software)
-        if !software, !quiet, Self.replacingSlowSessions { slowState = EncoderSlowState(now: CACurrentMediaTime()) }
+                                       software: software, mode: self.mode)
+        if !software, !quiet, self.mode == .normal, Self.replacingSlowSessions { slowState = EncoderSlowState(now: CACurrentMediaTime()) }
 
         let t = DispatchSource.makeTimerSource(queue: watchdogQueue)
         t.schedule(deadline: .now() + 0.5, repeating: 0.5, leeway: .milliseconds(100))
@@ -167,16 +184,21 @@ final class HEVCEncoder {
     /// A session with this encoder's settings, ready for its first frame: the stream's first, and
     /// each one that replaces a session settled in the slow state.
     private static func makeSession(width: Int, height: Int, fps: Int, bitrate: Int, prioritizeSpeed: Bool,
-                                    software: Bool) throws -> VTCompressionSession {
+                                    software: Bool, mode: EncoderMode.Mode = .normal) throws -> VTCompressionSession {
         var s: VTCompressionSession?
         var spec: [CFString: Any] = [:]
         if software { spec[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = false }
+        if !software, mode == .lowLatency { spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
         let status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height),
             codecType: kCMVideoCodecType_HEVC, encoderSpecification: spec.isEmpty ? nil : spec as CFDictionary,
             imageBufferAttributes: nil, compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil, compressionSessionOut: &s)
         guard status == noErr, let session = s else { throw EncoderError.create(status) }
+        if !software, mode == .lowLatency {
+            let ltr = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_EnableLTR, value: kCFBooleanTrue)
+            guard ltr == noErr else { VTCompressionSessionInvalidate(session); throw EncoderError.create(ltr) }
+        }
 
         func set(_ key: CFString, _ value: CFTypeRef) { VTSessionSetProperty(session, key: key, value: value) }
         set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
@@ -189,7 +211,7 @@ final class HEVCEncoder {
         set(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
         set(kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber)
         set(kVTCompressionPropertyKey_DataRateLimits, [bitrate / 8, 1] as CFArray)
-        if prioritizeSpeed || software, #available(macOS 14.0, *) {
+        if (prioritizeSpeed || software) && (software || mode == .normal), #available(macOS 14.0, *) {
             set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
         }
         VTCompressionSessionPrepareToEncodeFrames(session)
@@ -266,8 +288,19 @@ final class HEVCEncoder {
     /// before it (the older picture would then go into VideoToolbox last and stay on the device
     /// until the next repaint, and `lastFrame` fall back to it).
     func requestKeyframe() {
+        requestRecovery(keyframe: true)
+    }
+
+    func requestRefresh() {
+        requestRecovery(keyframe: false)
+    }
+
+    /// Network queue → lock, sharing the still-window path and the existing one-slot mailbox.
+    private func requestRecovery(keyframe: Bool) {
         lock.lock()
-        mailbox.keyframeRequested = true
+        if keyframe { mailbox.keyframeRequested = true }
+        else if mode == .lowLatency { refreshRequested = true; refreshRetries = 0 }
+        else { lock.unlock(); return }   // normal mode again: nothing to refresh, no extra frame
         let now = CACurrentMediaTime()
         var admission: Admission?
         var lookAgainIn: CFTimeInterval?
@@ -291,7 +324,7 @@ final class HEVCEncoder {
         lock.lock()
         let now = CACurrentMediaTime()
         var admission: Admission?
-        if mailbox.keyframeRequested, !mailbox.dead, !mailbox.frameOnItsWay, now - lastFrameAt >= Self.stillAfter,
+        if (mailbox.keyframeRequested || refreshRequested), !mailbox.dead, !mailbox.frameOnItsWay, now - lastFrameAt >= Self.stillAfter,
            let last = lastFrame {
             admission = admitLocked(last, pts: reencodePTS(), fromCapture: false, now: now)
         }
@@ -354,13 +387,33 @@ final class HEVCEncoder {
         // A new session is waiting (the slow state): this frame goes into it. The old one holds no
         // frame now, since this one was let in only once the last came back.
         var retired: VTCompressionSession?
+        var switched: ((Bool) -> Void)?
         if handOver != nil, let next = replacement {
             replacement = nil
             retired = session
             session = next
             self.session = next
+            if let nextMode = replacementMode {
+                mode = nextMode
+                slowState = !software && !quiet && nextMode == .normal && Self.replacingSlowSessions
+                    ? EncoderSlowState(now: now) : nil
+                replacementMode = nil
+                switched = replacementDone
+                replacementDone = nil
+                makingMode = false
+            }
+            epoch = UUID()
+            acknowledgedToken = nil
+            refreshRequested = false
             slowState?.swapped(at: now)
         }
+        let outputEpoch = epoch, outputMode = mode
+        let refresh = handOver != nil && refreshRequested && mode == .lowLatency
+        if handOver != nil { refreshRequested = false }
+        let ack = acknowledgedToken
+        if handOver != nil { acknowledgedToken = nil }
+        let syntheticToken: Int64? = fakeLTR && mode == .lowLatency ? fakeToken : nil
+        if syntheticToken != nil { fakeToken += 1 }
         lock.unlock()
         guard let handOver else { return }   // a frame queued just before the watchdog gave up
         if let retired {
@@ -376,10 +429,17 @@ final class HEVCEncoder {
             VTCompressionSessionCompleteFrames(retired, untilPresentationTimeStamp: .invalid)
             Self.retire(retired)
         }
+        switched?(true)
         if handOver.ptsFixed { bump("enc.ptsFixed") }
         // A new session starts with a keyframe anyway; forcing it keeps the retry below for it.
         let forced = handOver.keyframe || retired != nil
-        let props: CFDictionary? = forced ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        var options: [CFString: Any] = [:]
+        if forced { options[kVTEncodeFrameOptionKey_ForceKeyFrame] = true }
+        if outputMode == .lowLatency, !fakeLTR {
+            if let ack { options[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = [NSNumber(value: ack)] }
+            if refresh && !forced { options[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
+        }
+        let props: CFDictionary? = options.isEmpty ? nil : options as CFDictionary
         let pts = handOver.pts
 
         if testHoldEachFrame > 0 { Thread.sleep(forTimeInterval: testHoldEachFrame) }
@@ -402,17 +462,72 @@ final class HEVCEncoder {
                 // keyframe must not go with it: on a static window nothing would ask again and a
                 // client waiting for a keyframe would wait for good.
                 if forced { self.retryKeyframe() }
+                else if refresh { self.retryRefresh() }
                 return
             }
             self.bump("enc.out")
-            self.handle(sampleBuffer)
+            self.handle(sampleBuffer, epoch: outputEpoch, mode: outputMode, refresh: refresh && !forced, syntheticToken: syntheticToken)
         }
         if status != noErr {
             // Refused outright; the handler may never run. Free the slot ourselves, or the watchdog
             // would call a transient error a hang and drop the stream to the software encoder.
             bump("enc.refused")
             if forced { retryKeyframe() }
+            else if refresh { retryRefresh() }
             frameReturned(id, bytes: nil)
+        }
+    }
+
+    /// Tokens cross the network queue back to the encoder lock. A retired session's delayed ack
+    /// must never acknowledge a numerically identical token of its successor.
+    func acknowledge(_ token: Int64, epoch: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        guard self.epoch == epoch, mode == .lowLatency else { return }
+        // Only the newest globally delivered frame is needed, keeping this mailbox bounded too.
+        acknowledgedToken = token
+    }
+
+    private func retryRefresh() {
+        lock.lock()
+        let again = refreshRetries < 3 && mode == .lowLatency && !mailbox.dead
+        if again { refreshRetries += 1; refreshRequested = true }
+        lock.unlock()
+        if again { watchdogQueue.asyncAfter(deadline: .now() + Self.stillAfter + 0.01) { [weak self] in self?.keyframeCheck() } }
+    }
+
+    /// Network queue. Build off-thread while capture carries on, then use the existing swap at
+    /// hand-over. A still window also needs a hand-over to take the replacement.
+    func switchMode(_ wanted: EncoderMode.Mode, done: @escaping (Bool) -> Void) {
+        lock.lock()
+        guard !mailbox.dead, !makingMode, wanted != mode, !software || fakeLTR else {
+            let same = wanted == mode
+            lock.unlock(); done(same); return
+        }
+        makingMode = true
+        lock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { done(false); return }
+            func make() -> VTCompressionSession? {
+                try? Self.makeSession(width: self.width, height: self.height, fps: self.fps,
+                                      bitrate: self.bitrate, prioritizeSpeed: self.prioritizeSpeed,
+                                      software: self.software, mode: wanted)
+            }
+            // Creating a low-latency session can fail once and work the next time (-12902, seen
+            // on this hardware): one more try before the stream stays on keyframe recovery.
+            let made = make() ?? (wanted == .lowLatency ? make() : nil)
+            self.lock.lock()
+            if made == nil, wanted == .lowLatency { self.lowLatencyFailedLocked = true }
+            let taken = made != nil && !self.mailbox.dead
+            let spare = taken ? self.replacement : nil
+            if taken {
+                self.replacement = made
+                self.replacementMode = wanted
+                self.replacementDone = done
+            } else { self.makingMode = false }
+            self.lock.unlock()
+            if let spare { Self.retire(spare) }
+            if taken { self.requestKeyframe() }
+            else { if let made { Self.retire(made) }; done(false) }
         }
     }
 
@@ -485,7 +600,7 @@ final class HEVCEncoder {
             let made = try? HEVCEncoder.makeSession(width: w, height: h, fps: fps, bitrate: bitrate, prioritizeSpeed: speed, software: false)
             guard let self else { if let made { HEVCEncoder.retire(made) }; return }
             self.lock.lock()
-            let taken = made != nil && !self.mailbox.dead
+            let taken = made != nil && !self.mailbox.dead && !self.makingMode && self.mode == .normal && self.replacement == nil
             if taken { self.replacement = made } else { self.slowState?.replacementFailed(at: CACurrentMediaTime()) }
             self.lock.unlock()
             if !taken, let made { HEVCEncoder.retire(made) }
@@ -521,7 +636,7 @@ final class HEVCEncoder {
         if !quiet { Stats.shared.bump(key) }
     }
 
-    private func handle(_ sb: CMSampleBuffer) {
+    private func handle(_ sb: CMSampleBuffer, epoch: UUID, mode: EncoderMode.Mode, refresh: Bool, syntheticToken: Int64?) {
         var isKey = true
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
            let first = arr.first, let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
@@ -539,6 +654,15 @@ final class HEVCEncoder {
             CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: raw.baseAddress!)
         }
         guard copied == noErr else { return }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]]
+        let token = syntheticToken ?? (CMGetAttachment(sb, key: kVTSampleAttachmentKey_RequireLTRAcknowledgementToken,
+                                                     attachmentModeOut: nil) as? NSNumber)?.int64Value
+            ?? (attachments?.first?[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] as? NSNumber)?.int64Value
+        // TEST ONLY: a software refresh is an ordinary delta marked recovery. This is correct
+        // only because the fake never drops an encoder reference; it does not prove HEVC LTR.
+        let frame = RecoveryPolicy.Frame(epoch: epoch, mode: mode, token: mode == .lowLatency ? token : nil,
+                                         recovery: refresh && !isKey)
+        onOutput?(data, isKey, ps, frame)
         onEncoded?(data, isKey, ps)
     }
 

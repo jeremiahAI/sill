@@ -76,6 +76,75 @@ func feed(_ enc: HEVCEncoder, count: Int, fps: Double = 60, from: Int = 0, captu
 
 // E1: every kind of session (a stream's on the hardware, a probe's, the software encoder's) lets
 // one frame in at a time, and none prints anything when it is made.
+// E8 exercises the real optional LTR path with stand-in VT; no probe pixel buffers are needed.
+if CommandLine.arguments.dropFirst().first == "E8" {
+    FakeVT.reset()
+    let enc = try! HEVCEncoder(width: 16, height: 16, fps: 60, bitrate: 1_000_000,
+                               prioritizeSpeed: true, quiet: true, mode: .lowLatency)
+    let done = DispatchSemaphore(value: 0)
+    let outputLock = UnfairLock()
+    var outputs: [(key: Bool, frame: RecoveryPolicy.Frame)] = []
+    enc.onOutput = { _, key, _, frame in
+        outputLock.run { outputs.append((key, frame)) }
+        done.signal()
+    }
+    enc.encode(makeFrame(seq: 1), pts: CMTime(value: 1, timescale: 60))
+    expect(done.wait(timeout: .now() + 1) == .success, "LTR first frame returns")
+    let first = outputLock.run { outputs[0] }
+    expect(first.key && first.frame.token == 0, "sample-buffer token zero extracted from initial keyframe")
+    enc.acknowledge(0, epoch: first.frame.epoch)
+    Thread.sleep(forTimeInterval: 0.07)
+    enc.requestRefresh()
+    expect(done.wait(timeout: .now() + 1) == .success, "still-window refresh returns")
+    let refreshed = outputLock.run { outputs.last! }
+    expect(!refreshed.key && refreshed.frame.recovery, "still refresh is a non-key recovery output")
+    let calls = FakeVT.callsOf(FakeVT.lastSession)
+    expect(calls.last?.refresh == true && calls.last?.acks == [0], "VT receives ForceLTRRefresh and only delivered token")
+    let ltrSession = FakeVT.lastSession
+    let properties = FakeVT.lock.run { FakeVT.properties[ltrSession] ?? [] }
+    expect(properties.contains(kVTCompressionPropertyKey_EnableLTR as String), "EnableLTR set")
+    expect(!properties.contains(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String), "unsupported speed property omitted")
+    let switched = DispatchSemaphore(value: 0)
+    enc.switchMode(.normal) { ok in expect(ok, "mode replacement installed"); switched.signal() }
+    expect(switched.wait(timeout: .now() + 1) == .success, "still window installs normal replacement")
+    expect(done.wait(timeout: .now() + 1) == .success, "replacement's first output returns")
+    let normal = outputLock.run { outputs.last! }
+    expect(normal.key && normal.frame.mode == .normal && normal.frame.epoch != first.frame.epoch,
+           "replacement starts with a keyframe in a new epoch")
+    let lowAgain = DispatchSemaphore(value: 0)
+    enc.switchMode(.lowLatency) { ok in expect(ok, "low-latency replacement installed"); lowAgain.signal() }
+    expect(lowAgain.wait(timeout: .now() + 1) == .success, "still window installs low-latency replacement")
+    expect(done.wait(timeout: .now() + 1) == .success, "new low-latency first output")
+    enc.acknowledge(999, epoch: first.frame.epoch)
+    enc.requestRefresh()
+    expect(done.wait(timeout: .now() + 1) == .success, "new epoch refresh returns")
+    expect(FakeVT.callsOf(FakeVT.lastSession).last?.acks == [], "old epoch tokens never acknowledged to replacement")
+    let fallback = outputLock.run { outputs.last! }
+    expect(fallback.key && !fallback.frame.recovery, "VT IDR fallback follows the existing keyframe path")
+    let fake = try! HEVCEncoder(width: 16, height: 16, fps: 60, bitrate: 1_000_000,
+                                prioritizeSpeed: false, software: true, quiet: true, mode: .lowLatency, fakeLTR: true)
+    let fakeDone = DispatchSemaphore(value: 0)
+    var fakeOutputs: [(key: Bool, frame: RecoveryPolicy.Frame)] = []
+    fake.onOutput = { _, key, _, frame in outputLock.run { fakeOutputs.append((key, frame)) }; fakeDone.signal() }
+    fake.encode(makeFrame(seq: 2), pts: CMTime(value: 1, timescale: 60))
+    expect(fakeDone.wait(timeout: .now() + 1) == .success, "fake software first frame returns")
+    fake.requestRefresh()
+    expect(fakeDone.wait(timeout: .now() + 1) == .success, "fake software still refresh returns")
+    let fakeFrames = outputLock.run { fakeOutputs }
+    expect(fakeFrames.count == 2 && fakeFrames.map { $0.frame.token } == [0, 1], "fake tokens increase")
+    expect(fakeFrames.last?.key == false && fakeFrames.last?.frame.recovery == true, "fake refresh is a normal software delta")
+    let fakeSession = FakeVT.lastSession
+    let fakeSpec = FakeVT.lock.run { FakeVT.specifications[fakeSession] ?? [:] }
+    let fakeProperties = FakeVT.lock.run { FakeVT.properties[fakeSession] ?? [] }
+    expect(fakeSpec[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String] == false
+           && fakeSpec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] == nil,
+           "fake mode never selects hardware or low-latency VT")
+    expect(!fakeProperties.contains(kVTCompressionPropertyKey_EnableLTR as String), "fake mode never sets EnableLTR")
+    withExtendedLifetime((enc, fake)) {}
+    print(failures == 0 ? "PASS: \(checks) LTR checks" : "FAIL: \(failures) of \(checks) LTR checks")
+    exit(failures == 0 ? 0 : 1)
+}
+
 if !onlyE7 {
     var held: [String: Int] = [:]
     var printed = ""

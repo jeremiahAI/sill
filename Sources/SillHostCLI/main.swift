@@ -15,7 +15,22 @@ var config = HostConfig.standard
 
 // Optional. Streams the first window whose app name or title matches, before any client asks.
 // Normally left off: the client picks a window from its bar.
-let preselect = CommandLine.arguments.dropFirst().first { !$0.hasPrefix("--") }
+let encoderIndex = CommandLine.arguments.firstIndex(of: "--encoder")
+let encoderValueIndex = encoderIndex.map { $0 + 1 }
+let preselect = CommandLine.arguments.enumerated().dropFirst().first {
+    !$0.element.hasPrefix("--") && $0.offset != encoderValueIndex
+}?.element
+if let raw = CommandLine.arguments.first(where: { $0.hasPrefix("--encoder=") })?.dropFirst("--encoder=".count).description
+    ?? encoderValueIndex.flatMap({ CommandLine.arguments.indices.contains($0) ? CommandLine.arguments[$0] : nil }) {
+    guard let setting = EncoderMode.Setting(rawValue: raw) else {
+        print("--encoder takes auto, normal or low-latency.")
+        exit(2)
+    }
+    config.encoder = setting
+} else if encoderIndex != nil {
+    print("--encoder takes auto, normal or low-latency.")
+    exit(2)
+}
 
 // `SillHost --synthetic`: the Desktop source streams a moving test pattern instead of the screen,
 // so the encoder, its software fallback and the network can be checked without Screen Recording.

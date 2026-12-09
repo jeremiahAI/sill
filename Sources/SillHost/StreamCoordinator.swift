@@ -846,6 +846,11 @@ package final class StreamCoordinator {
             // re-encoded once the window has been still for 50 ms (HEVCEncoder.requestKeyframe).
             self?.encoderBox.current?.requestKeyframe()
         }
+        server.onRefreshNeeded = { [weak self] in self?.encoderBox.current?.requestRefresh() }
+        server.onEncoderModeNeeded = { [weak self] mode, done in
+            guard let enc = self?.encoderBox.current else { done(false, false); return }
+            enc.switchMode(mode) { [weak enc] ok in done(ok, !ok && mode == .lowLatency && (enc?.lowLatencyFailed ?? false)) }
+        }
         server.onClientDisconnected = { [weak self] connection, departure in
             Task { @MainActor in
                 guard let self else { return }
@@ -1398,7 +1403,7 @@ package final class StreamCoordinator {
         let pair = new.effective(away: away)
         let newScale = useSoftwareEncoder ? min(pair.captureScale, 1.0) : pair.captureScale
         if newFPS != fps || newScale != captureScale { return true }
-        if pair.bitrate != bitrate || new.prioritizeSpeed != config.prioritizeSpeed { return true }
+        if pair.bitrate != bitrate || new.prioritizeSpeed != config.prioritizeSpeed || new.encoder != config.encoder { return true }
         if new.virtualDisplay != config.virtualDisplay, case .window = active { return true }
         return false
     }
@@ -3246,8 +3251,23 @@ package final class StreamCoordinator {
                   + " (TEST ONLY: \(VirtualDesktopBudget.testEncoderVariable))")
             (width, height) = held
         }
-        let enc = try HEVCEncoder(width: width, height: height, fps: fps, bitrate: streamBitrate, prioritizeSpeed: prioritizeSpeed,
+        // TEST ONLY: fake LTR is admitted only on a synthetic software-encoder host. The probe
+        // short-circuits on the software path, so a test can never touch the hardware encoder.
+        let fakeLTR = synthetic && useSoftwareEncoder
+            && ProcessInfo.processInfo.environment["SILL_TEST_SOFTWARE_ENCODER"] == "1"
+            && ProcessInfo.processInfo.environment["SILL_TEST_FAKE_LTR"] == "1"
+        let ltrAvailable = fakeLTR || (!useSoftwareEncoder && EncoderProbe.lowLatencyLTR)
+        let mode = server.configureEncoder(setting: config.encoder, available: ltrAvailable)
+        let enc: HEVCEncoder
+        do {
+            enc = try HEVCEncoder(width: width, height: height, fps: fps, bitrate: streamBitrate, prioritizeSpeed: prioritizeSpeed,
+                                  software: useSoftwareEncoder, mode: mode, fakeLTR: fakeLTR)
+        } catch {
+            guard mode == .lowLatency else { throw error }
+            server.disableLTR()
+            enc = try HEVCEncoder(width: width, height: height, fps: fps, bitrate: streamBitrate, prioritizeSpeed: prioritizeSpeed,
                                   software: useSoftwareEncoder)
+        }
         enc.onHung = { [weak self, weak enc] in
             Task { @MainActor in
                 guard let enc else { return }
@@ -3255,7 +3275,7 @@ package final class StreamCoordinator {
             }
         }
         let server = self.server
-        enc.onEncoded = { [weak self] data, isKey, parameterSets in
+        enc.onOutput = { [weak self, weak enc] data, isKey, parameterSets, recovery in
             let now = Date().timeIntervalSince1970
             if let ps = parameterSets {
                 let sets = ps.encoded()
@@ -3264,7 +3284,8 @@ package final class StreamCoordinator {
                 let sentAt = CFAbsoluteTimeGetCurrent()
                 Task { @MainActor in self?.parameterSetsSent(sets, at: sentAt) }
             }
-            server.broadcast(StreamMessage(kind: .frame, timestamp: now, isKeyframe: isKey, payload: data), picture: picture)
+            server.broadcast(StreamMessage(kind: .frame, timestamp: now, isKeyframe: isKey, payload: data), picture: picture,
+                             recovery: recovery) { [weak enc] token in enc?.acknowledge(token, epoch: recovery.epoch) }
         }
         if source == .desktop, picture != .placeholder, desktopStartsToFail > 0 {
             // TEST ONLY (SILL_TEST_DESKTOP_FAIL, a --synthetic host): this start fails where the capture

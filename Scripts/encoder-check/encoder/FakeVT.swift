@@ -83,6 +83,8 @@ struct Call {
     let forced: Bool
     let at: CFTimeInterval
     var refused = false
+    var refresh = false
+    var acks: [Int64] = []
 }
 struct Output { let session: Int; let n: Int; let at: CFTimeInterval }
 
@@ -96,6 +98,8 @@ enum FakeVT {
     static var serialEngine = false
     static var calls: [Call] = []
     static var outputs: [Output] = []
+    static var specifications: [Int: [String: Bool]] = [:]
+    static var properties: [Int: [String]] = [:]
     /// The most frames each session held at once, by session number.
     static var maxHeld: [Int: Int] = [:]
     /// Sessions invalidated: when, and how many frames each still held then.
@@ -138,6 +142,7 @@ final class VTCompressionSession {
     private var lastDue: CFTimeInterval = 0
     private var engineFree: CFTimeInterval = 0
     private var invalid = false
+    private var acknowledgedLTR = false
     /// Outputs one after another, in the order the frames went in, as VideoToolbox's.
     private let callbacks: DispatchQueue
     private let never = DispatchSemaphore(value: 0)
@@ -156,6 +161,8 @@ final class VTCompressionSession {
         if invalidNow { return -12903 }
         let behavior = FakeVT.lock.run { FakeVT.plan(index, n, seq, software) }
         var call = Call(session: index, n: n, seq: seq, pts: pts, forced: forced, at: now)
+        call.refresh = ((props as NSDictionary?)?[kVTEncodeFrameOptionKey_ForceLTRRefresh as String] as? Bool) ?? false
+        call.acks = ((props as NSDictionary?)?[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens as String] as? [NSNumber])?.map(\.int64Value) ?? []
         switch behavior {
         case .refuse(let after):
             if after > 0 { Thread.sleep(forTimeInterval: after) }
@@ -177,7 +184,11 @@ final class VTCompressionSession {
                 FakeVT.calls.append(call)
                 return FakeVT.serialEngine
             }
-            let key = forced || n == 1
+            let hasAck = lock.run { () -> Bool in
+                if !call.acks.isEmpty { acknowledgedLTR = true }
+                return acknowledgedLTR
+            }
+            let key = forced || n == 1 || (call.refresh && !hasAck)
             let (due, count) = lock.run { () -> (CFTimeInterval, Int) in
                 held[n] = pb
                 var due = now + d
@@ -197,7 +208,13 @@ final class VTCompressionSession {
                     return (FakeVT.beforeHandler, FakeVT.afterHandler)
                 }
                 before?(session)
-                handler(noErr, [], Self.sample(session: session, call: n, pts: pts, key: key))
+                let sample = Self.sample(session: session, call: n, pts: pts, key: key)
+                let ltr = FakeVT.lock.run { FakeVT.specifications[session]?[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] == true }
+                if ltr, let sample {
+                    CMSetAttachment(sample, key: kVTSampleAttachmentKey_RequireLTRAcknowledgementToken,
+                                    value: NSNumber(value: n - 1), attachmentMode: kCMAttachmentMode_ShouldPropagate)
+                }
+                handler(noErr, [], sample)
                 after?(session)
             }
             return noErr
@@ -255,10 +272,15 @@ func VTCompressionSessionCreate(allocator: CFAllocator?, width: Int32, height: I
     let software = (spec?[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String] as? Bool) == false
     let delay = FakeVT.lock.run { FakeVT.createDelay }
     if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-    compressionSessionOut.pointee = VTCompressionSession(software: software)
+    let session = VTCompressionSession(software: software)
+    FakeVT.lock.run { FakeVT.specifications[session.index] = (encoderSpecification as? [String: Bool]) ?? [:] }
+    compressionSessionOut.pointee = session
     return noErr
 }
-@discardableResult func VTSessionSetProperty(_ session: VTCompressionSession, key: CFString, value: CFTypeRef?) -> OSStatus { noErr }
+@discardableResult func VTSessionSetProperty(_ session: VTCompressionSession, key: CFString, value: CFTypeRef?) -> OSStatus {
+    FakeVT.lock.run { FakeVT.properties[session.index, default: []].append(key as String) }
+    return noErr
+}
 @discardableResult func VTCompressionSessionPrepareToEncodeFrames(_ session: VTCompressionSession) -> OSStatus { noErr }
 func VTCompressionSessionEncodeFrame(_ session: VTCompressionSession, imageBuffer: CVImageBuffer, presentationTimeStamp: CMTime,
                                      duration: CMTime, frameProperties: CFDictionary?,
@@ -337,3 +359,12 @@ enum Inject {
         method_setImplementation(m, imp_implementationWithBlock(block))
     }
 }
+
+let kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder = "RequireHardwareAcceleratedVideoEncoder" as CFString
+
+// LTR names for the encoder's optional mode. They never resolve to VideoToolbox symbols.
+let kVTVideoEncoderSpecification_EnableLowLatencyRateControl = "EnableLowLatencyRateControl" as CFString
+let kVTCompressionPropertyKey_EnableLTR = "EnableLTR" as CFString
+let kVTEncodeFrameOptionKey_AcknowledgedLTRTokens = "AcknowledgedLTRTokens" as CFString
+let kVTEncodeFrameOptionKey_ForceLTRRefresh = "ForceLTRRefresh" as CFString
+let kVTSampleAttachmentKey_RequireLTRAcknowledgementToken = "RequireLTRAcknowledgementToken" as CFString

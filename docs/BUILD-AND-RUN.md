@@ -8,6 +8,7 @@ swift build -c release
 swift run -c release SillHost              # nothing streams until the iOS app picks a window
 swift run -c release SillHost Safari       # optional: preselect a matching window
 swift run -c release SillHost --synthetic  # Desktop streams a test pattern; no Screen Recording needed
+swift run -c release SillHost --encoder auto   # or normal / low-latency (also --encoder=…); auto by default, remote pacing losses only, no menu control
 swift run -c release SillHost --encoder-selftest   # is the hardware encoder alive? 5 s, exits
 swift run -c release SillHost --virtual-display   # picked windows stream from their own HiDPI display (off by default in the CLI; on in Sill.app)
 swift run -c release SillHost --virtual-display-selftest   # create/destroy one display, report what sees it ([Hz] [WxH] after it: `60 800x830`)
@@ -79,6 +80,7 @@ python3 Scripts/migrate-notes.py        # once, in a branch opened before 2026-1
 Scripts/agent-simulators.sh create      # once: the agents' simulators "Sill agents Duo" (iOS 27.1) and "Sill agents iPad" (iOS 27.0), shut down
 Scripts/harness-photos.sh Scripts/harness-photos/example.cases --baseline origin/main   # harness photos of HEAD (committed) on the agents' Duo, pixel for pixel against main's, in the heavy lock
 SILL_DISK_FLOOR_GB=15 Scripts/harness-photos.sh Scripts/harness-photos/set-070-a-duo.cases --baseline origin/main   # the same with the day's disk floor (DISK-FLOOR.txt's first field, in GB) for the tool's own 25
+Scripts/pacing/ltr.sh                   # encoder-free fake LTR vs normal recovery, TCP on loopback; build with Scripts/pacing/build.sh first
 Scripts/pacing/run.sh                   # remote pacing and the link's judge, this tree against origin/main, no encoder, all on loopback (~25 min; --full ~45; --list)
 Scripts/pacing/run.sh                   # pacing away and at home and the link's judge, this tree against origin/main, no encoder, all on loopback (~30 min; --full ~100; --list)
 Scripts/pacing/run.sh --home --max-seconds 53   # every case at home (issues #359 and #442, good links, two devices, the sound), no host past a minute (~70 min)
@@ -104,7 +106,7 @@ Scripts/release-ios.sh --bump --upload  # Noah: the next build to TestFlight (do
 Scripts/make-dmg.sh --sign - .build/Sill.app .build/Sill.dmg   # the download's disk image of any build, ad hoc (release.sh makes the real one)
 Scripts/app-icon-previews.sh [--looks DIR]   # Settings' App Icon pictures from Packaging/*.icon (ictool, iOS Default look, 288 px at 8 bits; DIR: every look of each, iOS and macOS)
 python3 -m http.server 8000 --directory site   # the website at http://localhost:8000
-Scripts/encoder-check/run.sh            # the encoder checks that never touch an encoder (safe while Sill.app streams)
+Scripts/encoder-check/run.sh            # the encoder checks that never touch an encoder (safe while Sill.app streams); encoder includes E8: tokens, refresh, epochs, IDR fallback and fake software LTR
 Scripts/menu-check/run.sh               # the menus' reader and mirror against Scripts/menufixture.swift, no host, no encoder (needs Accessibility)
 Scripts/restore-probe/run.sh            # TEST ONLY: a window Sill sized goes back, against a window of its own (needs Accessibility, Screen Recording, an unlocked screen)
 Scripts/privacy-probe/run.sh ~/Downloads/sill-handoff/next/privacy-darken/probe-report.txt   # TEST ONLY, NOAH ONLY (darkens the screens in spells of at most 10 s): G0, in Terminal.app with Screen Recording and Accessibility, no device connected
@@ -220,6 +222,15 @@ every rebuilt binary; set it on every headless host whose test needs no real win
 A `--synthetic` host's Apps list reads this Mac's own disk alone (of the home folder, ~/Applications
 alone), never its other volumes (#370), so it never makes macOS ask the app that runs it whether it
 may read a removable volume or the Downloads folder.
+`SILL_TEST_FAKE_LTR=1`, only with `--synthetic` and `SILL_TEST_SOFTWARE_ENCODER=1`, pretends low-latency/LTR is
+available: software sessions, increasing synthetic tokens, refresh requests emitted as ordinary deltas marked
+recovery inside the host. This tests pacing/acknowledgement only: the fake never drops an encoder reference and
+cannot validate a decoder's HEVC LTR recovery. It opens no hardware probe. Example (a person runs it where listening
+sockets are allowed):
+`SILL_TEST_LOOPBACK=1 SILL_TEST_SOFTWARE_ENCODER=1 SILL_TEST_FAKE_LTR=1 SILL_TEST_NO_ROUTER=1 SILL_TEST_NO_SCREEN=1 .build/release/SillHost --synthetic --encoder low-latency`.
+`enc.mode 1` is present only in low-latency mode; `enc.switches`, `net.refresh` and `net.refreshAsked` count only
+actual switches, recovery frames sent and refresh requests. Normal-mode output keeps its existing shape.
+
 `SILL_TEST_SOFTWARE_ENCODER=1` starts on the software encoder, with
 no launch probe and no re-check, so a test never touches the hardware encoder
 (60 fps at most: a 120 fps sampler test needs the hardware, and so the

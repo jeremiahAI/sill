@@ -70,6 +70,8 @@ final class StreamServer {
         /// When it was admitted (registered), which is when the dead-peer grace starts.
         var connectedAt = Date().timeIntervalSince1970
         var needsKeyframe = true
+        /// Only a pacing drop can recover without parameter sets. Images/restarts/joins cannot.
+        var lostDelta = false
         var lastStatsPrint = 0.0  // CFAbsoluteTime of the last clientStats line, to rate-limit the log
         /// The worst frame age and rtt reported since that line, -1 for none. The next line prints
         /// them, so a report the rate limit skips still shows its spike. Only newer clients send maxima.
@@ -237,6 +239,88 @@ final class StreamServer {
     /// A client fell behind and lost a delta frame; the encoder should produce a keyframe now
     /// rather than in up to 4 s. Called on the network queue.
     var onKeyframeNeeded: (() -> Void)?
+    var onRefreshNeeded: (() -> Void)?
+    /// `done(switched, unavailable)`: unavailable only when the low-latency session could not be made.
+    var onEncoderModeNeeded: ((EncoderMode.Mode, @escaping (Bool, Bool) -> Void) -> Void)?
+
+    // Network queue only. Desired mode is the policy's; actual mode comes with encoded frames.
+    private var encoderMode: EncoderMode?
+    private var ltrFailed = false
+    private var lowLatency = false
+    private var encoderEpoch: UUID?
+    private var lastRefreshRequest: TimeInterval = -.infinity
+
+    /// Main actor, before creating an encoder. Preserve loss history across pipeline restarts.
+    func configureEncoder(setting: EncoderMode.Setting, available: Bool) -> EncoderMode.Mode {
+        queue.sync {
+            let available = available && !ltrFailed
+            if encoderMode?.setting != setting || encoderMode?.available != available {
+                encoderMode = EncoderMode(setting: setting, available: available)
+            }
+            // The sweep stops with the last client: a mode left from minutes ago must not open
+            // a low-latency session only to be rebuilt a second later.
+            _ = encoderMode?.update(now: ProcessInfo.processInfo.systemUptime)
+            return encoderMode!.mode
+        }
+    }
+
+    /// Main actor, if the small probe succeeded but the stream-sized session could not be made.
+    func disableLTR() {
+        queue.sync {
+            ltrFailed = true
+            encoderMode = EncoderMode(setting: encoderMode?.setting ?? .auto, available: false)
+        }
+    }
+
+    /// Network queue; a loss uses uptime just as the once-a-second sweep does.
+    private func judgeEncoder(lossTo device: String? = nil) {
+        guard let next = encoderMode?.update(now: ProcessInfo.processInfo.systemUptime, loss: device != nil) else { return }
+        onEncoderModeNeeded?(next) { [weak self] ok, unavailable in
+            guard let self else { return }
+            self.queue.async {
+                guard ok else {
+                    if unavailable {
+                        // A capability probe can succeed while a stream-sized session fails. Keep
+                        // keyframe recovery and do not keep trying an unavailable encoder this run.
+                        self.encoderMode = EncoderMode(setting: self.encoderMode?.setting ?? .auto, available: false)
+                        self.ltrFailed = true
+                    } else {
+                        // No encoder, a dying one or a switch already under way: the session did
+                        // not change, so neither does the policy (a client must not wait for a
+                        // replacement that is not coming). It may try again after the spacing.
+                        self.encoderMode?.notSwitched(from: next)
+                    }
+                    return
+                }
+                Stats.shared.bump("enc.switches")
+                if next == .lowLatency {
+                    print("Encoder: low-latency mode (2 frames lost to \(device ?? "a remote device") in 10 s).")
+                } else {
+                    print("Encoder: normal mode again (60 s without a lost frame).")
+                }
+            }
+        }
+    }
+
+    private func wantsRefresh(_ client: Client) -> Bool {
+        RecoveryPolicy.wantsRefresh(lowLatency: lowLatency, lostDelta: client.lostDelta,
+                                    awaitingFirstKeyframe: client.awaitingFirstKeyframe)
+    }
+
+    /// The entry keyframe will come from the replacement. Do not ask the retiring normal
+    /// session for another recovery keyframe while that session is being built.
+    private func awaitingLowLatency(_ client: Client) -> Bool {
+        client.lostDelta && !lowLatency && encoderMode?.mode == .lowLatency
+    }
+
+    /// Requests across clients share one clock; a real keyframe request takes priority separately.
+    private func askRefresh() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastRefreshRequest >= 0.1 else { return }
+        lastRefreshRequest = now
+        Stats.shared.bump("net.refreshAsked")
+        onRefreshNeeded?()
+    }
     /// Number of connected clients changed. Called on the network queue. Zero means the host can idle.
     var onClientCountChanged: ((Int) -> Void)?
     /// One connection ended (before `onClientCountChanged`), for per-client state such as its rate, with how it ended
@@ -311,7 +395,11 @@ final class StreamServer {
 
     /// The coordinator flips this with the active source. Thread-safe.
     func setStreaming(_ on: Bool) {
-        queue.async { [self] in streaming = on; updateTicking() }
+        queue.async { [self] in
+            streaming = on
+            if !on { Stats.shared.encoderLowLatency = false }
+            updateTicking()
+        }
     }
 
     /// On the network queue.
@@ -1409,6 +1497,7 @@ final class StreamServer {
     }
 
     private func sweep() {
+        judgeEncoder()
         let now = Date().timeIntervalSince1970
         let uptime = ProcessInfo.processInfo.systemUptime
         let since = lastSweepAt
@@ -1502,9 +1591,11 @@ final class StreamServer {
             for c in homeWaiting { c.homePacing.requested() }
             ask = true
         }
-        if !waiting.isEmpty, remoteKeyframeDue(now) {
+        if waiting.contains(where: { wantsRefresh($0) }) { askRefresh() }
+        let keyWaiting = waiting.filter { !wantsRefresh($0) && !awaitingLowLatency($0) }
+        if !keyWaiting.isEmpty, remoteKeyframeDue(now) {
             lastRemoteKeyframeRequest = now
-            for client in waiting { client.keyframeWanted = false }
+            for client in keyWaiting { client.keyframeWanted = false }
             ask = true
         }
         if ask { onKeyframeNeeded?() }
@@ -1569,6 +1660,7 @@ final class StreamServer {
             for client in clients.values {
                 client.needsKeyframe = true
                 client.awaitingFirstKeyframe = true
+                client.lostDelta = false
             }
         }
     }
@@ -1828,6 +1920,16 @@ final class StreamServer {
                     }
                 } else if header.kind == .pairingWanted && client.route.isRemote {
                     // "Show your pairing code" comes only from a device near the Mac: ignored here.
+                } else if header.kind == .keyframeRequest {
+                    if self.lowLatency {
+                        // Decoder interruption needs parameter sets/a real keyframe, even if a
+                        // pacing refresh is already on its way. Never acknowledge deltas it skips.
+                        client.needsKeyframe = true
+                        client.lostDelta = false
+                        client.keyframeWanted = true
+                    }
+                    self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp,
+                                                  isKeyframe: header.isKeyframe, payload: payload), c, arrived)
                 } else if header.kind == .fileChunk || header.kind == .fileTransfer, let onFile = self.onFileMessage {
                     // Files (FileHub): off this queue at once; the loop reads on unless too much of them waits.
                     let size = payload.count
@@ -1913,10 +2015,28 @@ final class StreamServer {
     /// Thread-safe: hops onto the network queue. `picture`: what a frame or its parameter sets show
     /// (LockPolicy.Picture; nil counts as a window's), for the gate: from the moment the Mac reads locked
     /// nothing of it goes out but the placeholder (a frame withheld here is never counted against a link).
-    func broadcast(_ message: StreamMessage, picture: LockPolicy.Picture? = nil) {
+    func broadcast(_ message: StreamMessage, picture: LockPolicy.Picture? = nil,
+                   recovery: RecoveryPolicy.Frame? = nil, acknowledge: ((Int64) -> Void)? = nil) {
         let data = message.serialized()
         queue.async { [self] in
             if lockGate.withholds(message.kind, picture: picture) { withheld(message.kind, for: nil); return }
+            if message.kind == .frame, let recovery {
+                let wasLowLatency = lowLatency
+                lowLatency = recovery.mode == .lowLatency
+                Stats.shared.encoderLowLatency = streaming && lowLatency
+                if encoderEpoch != recovery.epoch {
+                    let needsNewReference = encoderEpoch != nil && (lowLatency || wasLowLatency)
+                    encoderEpoch = recovery.epoch
+                    for c in clients.values where needsNewReference {
+                        c.lostDelta = false
+                        // The epoch opens with its keyframe: a healthy client takes it by its
+                        // usual pacing. Only a delta from a session it never saw needs asking.
+                        guard !message.isKeyframe else { continue }
+                        c.needsKeyframe = true
+                        c.keyframeWanted = true
+                    }
+                }
+            }
             if message.kind == .parameterSets { lastParameterSets = data }
             let now = Date().timeIntervalSince1970
             let uptime = ProcessInfo.processInfo.systemUptime
@@ -1935,13 +2055,19 @@ final class StreamServer {
                 }
             }
             var homeAsked = false
-            var wantKeyframe = false
+            var remoteAsked: [Client] = []
+            let audience = Set(clients.keys)
+            var sent: Set<ObjectIdentifier> = []
             defer {
+                if let token = RecoveryPolicy.acknowledgedToken(recovery?.token, audience: audience, sent: sent) {
+                    acknowledge?(token)
+                }
                 if homeAsked {
                     homeKeyframeRequests.recordRequest(now: uptime)
-                    wantKeyframe = true
                 }
-                if wantKeyframe { onKeyframeNeeded?() }
+                // A later client in this same broadcast may have supplied the entry loss.
+                // Recheck after the whole audience: its replacement already owes the keyframe.
+                if homeAsked || remoteAsked.contains(where: { !awaitingLowLatency($0) }) { onKeyframeNeeded?() }
             }
             for client in clients.values where client.connection.state == .ready && !client.evicted {
                 if message.kind == .parameterSets, !client.route.isRemote {
@@ -1954,12 +2080,15 @@ final class StreamServer {
                     // counted against its link, and comes back through a keyframe (`imageCrossed`).
                     Stats.shared.bump("net.waitKey")
                     client.needsKeyframe = true
+                    client.lostDelta = false
                     continue
                 }
                 // Too far behind, or no longer reading: dropped once, before this frame is queued for it.
                 if message.kind == .frame, evicts(client, now: now, uptime: uptime) { continue }
                 if message.kind == .frame, client.route.isRemote {
-                    if paceRemote(client, message: message, data: data) { wantKeyframe = true }
+                    let result = paceRemote(client, message: message, data: data, recovery: recovery?.recovery ?? false)
+                    if result.ask { remoteAsked.append(client) }
+                    if result.sent { sent.insert(ObjectIdentifier(client.connection)) }
                     continue
                 }
                 if message.kind == .frame {
@@ -2001,8 +2130,10 @@ final class StreamServer {
                             send(ps, to: client, now: now)
                         }
                         Stats.shared.bump("net.sent")
+                        if recovery?.recovery == true { Stats.shared.bump("net.refresh") }
                         client.sentThisSecond += 1
                         send(data, to: client, isFrame: true, isKeyframe: message.isKeyframe, now: now)
+                        sent.insert(ObjectIdentifier(client.connection))
                     }
                     continue
                 }
@@ -2044,6 +2175,7 @@ final class StreamServer {
                 if !client.imageBusy { client.imageSince = Date().timeIntervalSince1970 }
                 client.pendingImage = data
                 client.needsKeyframe = true      // its frames wait from now on (`imageBusy`)
+                client.lostDelta = false
                 pumpImage(client)
             }
         }
@@ -2097,6 +2229,7 @@ final class StreamServer {
         guard !client.imageBusy, clients[ObjectIdentifier(client.connection)] === client else { return }
         client.imageSince = nil
         client.needsKeyframe = true
+        client.lostDelta = false
         if client.route.isRemote {
             client.keyframeWanted = true     // asked for when its queue is idle and one is due (`paceRemote`, `sweep`)
         } else {
@@ -2216,32 +2349,38 @@ final class StreamServer {
     ///   has had none since it was admitted or the stream changed (the first keyframe).
     /// Returns whether to ask for one now. On `queue`. No new Stats key: skipped frames count as
     /// net.waitKey, dropped ones as net.dropped, sent ones as net.sent.
-    private func paceRemote(_ client: Client, message: StreamMessage, data: Data) -> Bool {
+    private func paceRemote(_ client: Client, message: StreamMessage, data: Data, recovery: Bool) -> (ask: Bool, sent: Bool) {
         var ask = false
         client.backlogFloor = min(client.backlogFloor, client.pendingBytes)
         if client.needsKeyframe {
-            guard message.isKeyframe else {
+            guard RecoveryPolicy.accepts(isKeyframe: message.isKeyframe, recovery: recovery, lowLatency: lowLatency,
+                                         lostDelta: client.lostDelta, awaitingFirstKeyframe: client.awaitingFirstKeyframe) else {
                 Stats.shared.bump("net.waitKey")
                 if !client.awaitingFirstKeyframe { client.withheldThisSecond += 1 }
                 let now = Date().timeIntervalSince1970
-                if client.keyframeWanted, client.pendingBytes <= Self.remoteIdleBytes, remoteKeyframeDue(now) {
-                    lastRemoteKeyframeRequest = now
-                    client.keyframeWanted = false
-                    ask = true
+                if client.keyframeWanted, client.pendingBytes <= Self.remoteIdleBytes, !awaitingLowLatency(client) {
+                    if wantsRefresh(client) { askRefresh() }
+                    else if remoteKeyframeDue(now) {
+                        lastRemoteKeyframeRequest = now
+                        client.keyframeWanted = false
+                        ask = true
+                    }
                 }
-                return ask
+                return (ask, false)
             }
-            guard client.awaitingFirstKeyframe || client.pendingBytes <= Self.remoteBacklogBudget, let ps = lastParameterSets else {
-                // Its queue is still full: this keyframe is lost to it too. Ask again once it has
-                // drained (within the spacing) rather than wait for the encoder's own periodic one.
+            guard client.awaitingFirstKeyframe || client.pendingBytes <= Self.remoteBacklogBudget,
+                  !message.isKeyframe || lastParameterSets != nil else {
+                // A refresh uses exactly the keyframe's backlog budget, and is requested again
+                // while the client waits. New streams and other interruptions still need an IDR.
                 Stats.shared.bump("net.waitKey")
                 client.withheldThisSecond += 1
                 client.keyframeWanted = true
-                return false
+                return (false, false)
             }
-            send(ps, to: client)
+            if message.isKeyframe, let ps = lastParameterSets { send(ps, to: client) }
             client.needsKeyframe = false
             client.awaitingFirstKeyframe = false
+            client.lostDelta = false
         } else {
             let tooMuch: Bool
             if !client.keyframesInFlight.isEmpty {
@@ -2254,13 +2393,17 @@ final class StreamServer {
                 client.withheldThisSecond += 1
                 client.needsKeyframe = true
                 client.keyframeWanted = true
-                return false
+                // A lost keyframe took the encoder's references with it: only a keyframe recovers.
+                client.lostDelta = !message.isKeyframe
+                judgeEncoder(lossTo: client.device ?? "\(client.connection.endpoint)")
+                return (false, false)
             }
         }
         Stats.shared.bump("net.sent")
+        if recovery { Stats.shared.bump("net.refresh") }
         client.sentThisSecond += 1
         send(data, to: client, isFrame: true, isKeyframe: message.isKeyframe)
-        return false
+        return (false, true)
     }
 
     /// A remote client's backlog that never drops a frame: about a quarter second at 8 Mbps, 30

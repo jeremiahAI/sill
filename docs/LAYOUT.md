@@ -129,6 +129,12 @@ Below, "this file" means CLAUDE.md, and "Build and run below" means docs/BUILD-A
   `WindowList.pencil` is 1 or more (docs/pencil-pressure-plan.md). Viewport.swift's
   `CursorKind` is kind 50 (host → device, just before each kind 14: whether the
   cursor is one of macOS's standard ones; 50, not 46, which the camera holds).
+- `Sources/SillHost/EncoderMode.swift` — pure auto/forced encoder policy: two remote pacing losses in ten seconds
+  enter low-latency HEVC, sixty clean seconds leave, thirty seconds between switches; `Tests/checks/encoder-mode`.
+  `RecoveryPolicy.swift` — process-only session/token metadata, whole-audience TCP acknowledgement and refresh
+  admission; `Tests/checks/recovery-policy`. `LTRProbe.swift` — EncoderProbe's lazy, frame-free low-latency HEVC/LTR
+  capability check, skipped on software test hosts. HEVCEncoder swaps sessions in place and forgets old tokens;
+  StreamServer counts only remote pacing drops and acknowledges a frame only when every connected client got it.
 - `Sources/SillHost/` — the `SillHostCore` library. `StreamCoordinator` (main
   actor; owns the pipeline, switches sources on client request, raises the
   picked window in regular mode (never on the virtual display), applies
@@ -1077,7 +1083,8 @@ Below, "this file" means CLAUDE.md, and "Build and run below" means docs/BUILD-A
   links VideoToolbox), and `verify-hardware.sh` the hardware runs against a
   base commit built from `git archive` (parity, stream, harness, probe,
   keyframe), each only while `no-device.sh` finds no device connected to
-  Sill.app; outputs go to `.build/encoder-check/`.
+  Sill.app; outputs go to `.build/encoder-check/`. The encoder stand-in also checks LTR options, still refreshes,
+  mode replacements, epoch isolation, IDR fallback and synthetic software tokens (E8).
   `sillclient.py --hello=VER[,PROTO]` (or `none`) sends a device's hello
   first (`--hello-delay=S` S seconds after the connection is up, for a change
   made while a host's device gate holds it), and kind 22's new fields are
@@ -1838,3 +1845,8 @@ Below, "this file" means CLAUDE.md, and "Build and run below" means docs/BUILD-A
   a Duo size or `-SillHinge` on the iPad, and building or a first boot under 25 GB free
   (`SILL_DISK_FLOOR_GB`, the day's floor from DISK-FLOOR.txt, in its place); it never
   taps or types and needs no `no-device.sh` (no host, no encoder, stills only).
+
+- `Tests/checks/encoder-mode/` and `Tests/checks/recovery-policy/` — pure mode transitions and the acknowledgement/
+  recovery decision matrix (their README files describe the checks). `Scripts/pacing/ltr.sh` — encoder-free TCP
+  recovery comparison with fake tokens and refresh frames, plus the normal-mode control; `ltr-check.py` checks its
+  counters (normal still asks for keyframes, low-latency recovers with deltas and fewer withheld frames); requires loopback sockets.

@@ -55,7 +55,7 @@ encoder)
   # The real file, less the two imports FakeVT.swift stands in for; nothing else changes.
   src=$OUT/encoder-src; rm -rf $src; mkdir -p $src
   sed -e '/^import VideoToolbox$/d' -e '/^import StreamProtocol$/d' $ROOT/Sources/SillHost/HEVCEncoder.swift > $src/HEVCEncoder.swift
-  swiftc -O -module-name EncoderCheck $src/HEVCEncoder.swift $ROOT/Sources/SillHost/EncoderMailbox.swift \
+  swiftc -O -package-name sill -module-name EncoderCheck $src/HEVCEncoder.swift $ROOT/Sources/SillHost/EncoderMode.swift $ROOT/Sources/SillHost/RecoveryPolicy.swift $ROOT/Sources/SillHost/EncoderMailbox.swift \
     $ROOT/Sources/SillHost/EncoderSlowState.swift \
     $ROOT/Sources/SillHost/EncoderProbe.swift $ROOT/Scripts/encoder-check/encoder/FakeVT.swift \
     $ROOT/Scripts/encoder-check/encoder/main.swift -o $OUT/encoder-check || { failed=1; continue }
@@ -63,6 +63,7 @@ encoder)
   if nm -u $OUT/encoder-check | grep -q '_VT'; then echo "REFUSED: encoder-check imports a VideoToolbox symbol"; failed=1; continue; fi
   SILL_TEST_ENCODER_RECYCLE=1 $OUT/encoder-check || failed=1
   SILL_TEST_ENCODER_RECYCLE=0 $OUT/encoder-check E7 || failed=1
+  $OUT/encoder-check E8 || failed=1
   ;;
 slowstate)
   echo "== slow-state check"
