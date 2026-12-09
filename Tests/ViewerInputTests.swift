@@ -1,7 +1,7 @@
 import XCTest
 import Testing
 import AVFoundation
-@testable import SillViewer
+@testable import SillViewerKit
 import StreamProtocol
 import SillClientCore
 

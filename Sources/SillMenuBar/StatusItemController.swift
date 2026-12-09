@@ -20,7 +20,7 @@ struct MenuEntry: Equatable {
         case setSendAudio(Bool)
         case setMaxFPS(Int), setBitrate(Int), setCaptureScale(CGFloat)
         case toggleLaunchAtLogin
-        case showLog, showSettings, quit
+        case showDevices, showLog, showSettings, quit
         /// Settings on one tab (Remote Access…); the plain `showSettings` stays for ⌘,. (Swift
         /// allows no second case named `showSettings`.)
         case showSettingsTab(SettingsTab)
@@ -80,7 +80,8 @@ enum MenuBuilder {
                         permissions: PermissionState,
                         update: (offer: UpdatePolicy.Offer, running: SillVersion)? = nil,
                         install: UpdateMenuState = .none) -> [MenuEntry] {
-        var menu: [MenuEntry] = [MenuEntry(kind: .card, title: p.header)]
+        var menu: [MenuEntry] = [MenuEntry(kind: .card, title: p.header),
+            MenuEntry(kind: .item, title: "Connect to a Device…", key: "k", action: .showDevices)]
         for a in p.attention {
             let action: MenuEntry.Action = switch a.action {
             case .allowScreenRecording: .allowScreenRecording
@@ -339,6 +340,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         case .setBitrate(let bitrate): model.settings.config.bitrate = bitrate
         case .setCaptureScale(let scale): model.settings.config.captureScale = scale
         case .toggleLaunchAtLogin: model.loginItem.set(!model.loginItem.isOn)
+        case .showDevices: model.showDevices?()
         case .showLog: model.showLog?()
         case .showSettings: model.showSettings?(nil)
         case .showSettingsTab(let tab): model.showSettings?(tab)

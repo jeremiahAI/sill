@@ -1,29 +1,37 @@
 # Sill Viewer for macOS
 
-Build on macOS 14 or later with Xcode selected:
+Sill.app is both the Mac host and viewer. Build on macOS 14 or later with Xcode selected:
 
 ```sh
 swift build -c release
 swift test
-Scripts/make-viewer-app.sh
-open '.build/Sill Viewer.app'
+Scripts/make-app.sh
 ```
 
-The bundle has its own identity, `me.saffer.sill.viewer.dev`, and is signed with
-`SILL_SIGN_IDENTITY`, the first Apple Development identity, or an ad-hoc signature.
-The bundler never installs or launches the app. In restricted build environments,
+Choose **Connect to a Device…** (⌘K) in Sill's menu to open **Your devices**.
+Nearby and saved identities share a card. **Add by address** opens a sheet for
+an address or pairing link and a 12-digit code. Each connection has its own
+window, with Source, Shortcuts/Exact, Capture keyboard, Full Screen and Disconnect
+in the floating toolbar. Move the pointer near the top to reveal it; Reduce Motion
+keeps it visible. Window frames are remembered per host. While Devices or a stream
+window is open Sill has a Dock icon and a View menu; closing the last viewer window
+returns it to the menu bar.
+
+The existing Sill bundle identifier, entitlements and signing are unchanged.
+The separate viewer bundle and `make-viewer-app.sh` have been removed;
+`SillViewer` is now only the headless CLI. In restricted build environments,
 set `CLANG_MODULE_CACHE_PATH` and `SWIFTPM_MODULECACHE_OVERRIDE` to a writable
-folder and use `--disable-sandbox --build-system native` with SwiftPM. Xcode's
-build backend may otherwise fail creating dSYMs in a sandbox.
+folder and use `--disable-sandbox --build-system native` with SwiftPM, or set
+`SILL_DISABLE_SANDBOX=1` when invoking `Scripts/make-app.sh`.
 
 Nearby hosts use `_sill._tcp`; saved hosts retain the core's pinned connection and
-pairing behavior. Select a host or choose **Connect to address…**. Paste a `sill:`
+pairing behavior. Select a host or choose **Add by address**. Paste a `sill:`
 link or enter the host's address and 12-digit pairing code. Addresses with an
 explicit non-7455 port use the home/plain door (including synthetic hosts); port
 7455 uses TLS. Hosts discovered through Bonjour use their advertised door policy.
 The app reads an existing local host identity and recognition key without creating
 one or prompting, to hide its own host. `--allow-self` or `defaults write
-me.saffer.sill.viewer.dev AllowSelf -bool YES` permits self-connections. A host key
+me.saffer.sill.mac AllowSelf -bool YES` permits self-connections. A host key
 in an inaccessible keychain cannot be recognized locally until access is available.
 
 Use the Source menu for Desktop, an open window, or Next display. Input is mapped

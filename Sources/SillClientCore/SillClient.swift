@@ -44,11 +44,15 @@ public final class SillClient: ObservableObject {
 
     @Published public private(set) var state: State
     private let client: StreamClient
-    private static var allowSelf: Bool {
+    package static var allowSelf: Bool {
         CommandLine.arguments.contains("--allow-self") || UserDefaults.standard.bool(forKey: "AllowSelf")
     }
+    /// The merged app supplies the identity its host already loaded, including a release's
+    /// data-protection keychain identity. The CLI retains its read-only, noninteractive lookup.
+    package static var viewerHostIdentity: (id: String?, recognition: Data?)?
+    package static var localHost: (id: String?, recognition: Data?) { viewerHostIdentity ?? keychainLocalHost }
     /// Read only: never creates or changes the host's identity, and never prompts for its key.
-    private static let localHost: (id: String?, recognition: Data?) = {
+    private static let keychainLocalHost: (id: String?, recognition: Data?) = {
         #if os(macOS)
         let context = LAContext()
         context.interactionNotAllowed = true
@@ -75,6 +79,7 @@ public final class SillClient: ObservableObject {
     }()
     private let reporter = ClientStatsReporter()
     private var subscription: AnyCancellable?
+    private var savedHostsSubscription: AnyCancellable?
 
     public init() {
         let client = StreamClient()
@@ -170,6 +175,30 @@ public final class SillClient: ObservableObject {
         #endif
     }
     public var savedHosts: [(id: String, name: String)] { client.savedMacs.filter { Self.allowSelf || $0.macID != Self.localHost.id }.map { ($0.macID, $0.name) } }
+
+    /// Multiple Mac viewer sessions share the same paired identities. Opt in only for the
+    /// windowed viewer, so a pairing or last-connected update reaches every session before
+    /// another session persists its own copy of that list.
+    package func observeViewerSavedHosts() {
+        guard savedHostsSubscription == nil else { return }
+        savedHostsSubscription = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let refresh = { [weak self] in
+                    guard let self, !self.client.savedMacsSeeded else { return }
+                    let saved = SavedMacs.decode(UserDefaults.standard.string(forKey: SavedMacs.defaultsKey))
+                    guard saved != self.client.savedMacs else { return }
+                    self.client.savedMacs = saved
+                    self.client.recomputeMacs()
+                }
+                if Thread.isMainThread { refresh() }
+                else { DispatchQueue.main.async(execute: refresh) }
+            }
+    }
+
+    package var viewerSavedHosts: [(id: String, name: String, lastConnected: Date?)] {
+        client.savedMacs.map { ($0.macID, $0.name, $0.lastConnectedAt) }
+    }
 
     private static func snapshot(_ c: StreamClient) -> State {
         let pairing: Pairing

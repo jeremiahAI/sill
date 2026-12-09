@@ -4,17 +4,18 @@ import StreamProtocol
 import SillClientCore
 
 /// Both display-layer playback and the headless decoder consume the same HEVC samples.
-final class VideoDecoder {
+package final class VideoDecoder {
     private(set) var format: CMVideoFormatDescription?
     private var previous: Data?
     private var waiting = true
-    struct Session {
+    package struct Session {
         var decode: (CMSampleBuffer) -> (succeeded: Bool, image: CVPixelBuffer?)
         var invalidate: () -> Void
     }
     private var session: Session?
     private let makeSession: (CMVideoFormatDescription) -> Session?
-    init(makeSession: @escaping (CMVideoFormatDescription) -> Session? = VideoDecoder.makeSession) {
+    package convenience init() { self.init(makeSession: VideoDecoder.makeSession) }
+    init(makeSession: @escaping (CMVideoFormatDescription) -> Session?) {
         self.makeSession = makeSession
     }
     private static func makeSession(_ format: CMVideoFormatDescription) -> Session? {
@@ -32,14 +33,14 @@ final class VideoDecoder {
             return (status == noErr && decoded != nil, decoded)
         }, invalidate: { VTDecompressionSessionInvalidate(session) })
     }
-    var onPictureBack: (() -> Void)?
-    var onFailure: (() -> Void)?
-    var onSize: ((CGSize) -> Void)?
-    var onSample: ((CMSampleBuffer) -> Void)?
-    var onImage: ((CVPixelBuffer, Double) -> Void)?
-    var headless = false
+    package var onPictureBack: (() -> Void)?
+    package var onFailure: (() -> Void)?
+    package var onSize: ((CGSize) -> Void)?
+    package var onSample: ((CMSampleBuffer) -> Void)?
+    package var onImage: ((CVPixelBuffer, Double) -> Void)?
+    package var headless = false
     deinit { if let session { session.invalidate() } }
-    func apply(_ sets: ParameterSets) {
+    package func apply(_ sets: ParameterSets) {
         guard sets.sets.count >= 3, sets.sets.allSatisfy({ !$0.isEmpty }), [1,2,4].contains(sets.nalUnitHeaderLength) else { interrupted(clearFormat: true); return }
         guard previous != sets.encoded() || (headless && session == nil) else { return }
         let buffers = sets.sets.map { data -> UnsafeMutablePointer<UInt8> in
@@ -55,20 +56,20 @@ final class VideoDecoder {
         previous = sets.encoded()
         applyFormat(desc)
     }
-    func applyFormat(_ desc: CMVideoFormatDescription) {
+    package func applyFormat(_ desc: CMVideoFormatDescription) {
         session?.invalidate(); session = nil
         format = desc; waiting = true
         onFailure?()
         let d = CMVideoFormatDescriptionGetDimensions(desc)
         onSize?(CGSize(width: Int(d.width),height: Int(d.height)))
     }
-    func blank() { waiting = true }
-    func interrupted(clearFormat: Bool = false) {
+    package func blank() { waiting = true }
+    package func interrupted(clearFormat: Bool = false) {
         waiting = true
         if clearFormat { session?.invalidate(); session = nil; format = nil; previous = nil }
         onFailure?()
     }
-    func enqueue(_ data: Data, keyframe: Bool) {
+    package func enqueue(_ data: Data, keyframe: Bool) {
         guard !data.isEmpty else { interrupted(); return }
         guard let format else { interrupted(); return }
         guard !waiting || keyframe else { return }

@@ -1,6 +1,6 @@
 import AppKit
 
-/// The main menu of an app that never shows one. An accessory app (LSUIElement) has no menu bar,
+/// The app menu shown while viewer windows are open. An accessory app (LSUIElement) has no menu bar,
 /// but AppKit still routes key equivalents through the main menu, so without this ⌘C, ⌘A, ⌘F,
 /// ⌘W and ⌘Q would do nothing in the Settings and Log windows.
 enum MainMenu {
@@ -11,6 +11,7 @@ enum MainMenu {
         let sill = submenu(in: main, title: "Sill")
         sill.addItem(withTitle: "About Sill", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         sill.addItem(.separator())
+        sill.addItem(withTitle: "Connect to a Device…", action: #selector(AppDelegate.showDevices(_:)), keyEquivalent: "k")
         sill.addItem(withTitle: "Settings…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ",")
         sill.addItem(.separator())
         sill.addItem(withTitle: "Quit Sill", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -35,6 +36,13 @@ enum MainMenu {
             item.tag = Int(tag.rawValue)
         }
         findItem.submenu = find
+
+        let view = submenu(in: main, title: "View")
+        view.addItem(withTitle: "Exact Keys", action: #selector(AppDelegate.toggleExactKeys(_:)), keyEquivalent: "")
+        view.addItem(withTitle: "Capture Keyboard", action: #selector(AppDelegate.toggleCaptureKeyboard(_:)), keyEquivalent: "")
+        view.addItem(withTitle: "Full Screen", action: #selector(AppDelegate.viewerFullScreen(_:)), keyEquivalent: "")
+        view.addItem(.separator())
+        view.addItem(withTitle: "Disconnect", action: #selector(AppDelegate.disconnectViewer(_:)), keyEquivalent: "")
 
         let window = submenu(in: main, title: "Window")
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")

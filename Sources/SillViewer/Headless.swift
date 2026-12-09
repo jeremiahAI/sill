@@ -4,6 +4,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import QuartzCore
 import SillClientCore
+import SillViewerKit
 import StreamProtocol
 
 /// Script format: [{"delay":0.1,"event":{"key":{"hidUsage":6,"down":true,"modifiers":1048576}}}].

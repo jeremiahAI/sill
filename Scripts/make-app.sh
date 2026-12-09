@@ -76,16 +76,22 @@ bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' Packaging/In
 # 0.6.0 on and the nightlies set it (release.yml's publish job, nightly.yml's mac job; #62), and
 # release.sh names the architectures it built. Unset, the build is for this Mac's own architecture,
 # as it always was.
+# Restricted environments cannot nest SwiftPM's manifest sandbox. Explicit opt-in only;
+# ordinary development and release builds retain their existing build and signing behavior.
+swift_build=(swift build)
+if [ "${SILL_DISABLE_SANDBOX:-}" = 1 ]; then
+    swift_build+=(--disable-sandbox --build-system native)
+fi
 if [ "${SILL_UNIVERSAL:-}" = 1 ]; then
     bin=.build/universal
     for arch in arm64 x86_64; do
-        swift build -c release --product SillMenuBar --triple "$arch-apple-macosx" --scratch-path "$bin/$arch"
-        cp "$(swift build -c release --product SillMenuBar --triple "$arch-apple-macosx" --scratch-path "$bin/$arch" --show-bin-path)/SillMenuBar" "$bin/SillMenuBar-$arch"
+        "${swift_build[@]}" -c release --product SillMenuBar --triple "$arch-apple-macosx" --scratch-path "$bin/$arch"
+        cp "$("${swift_build[@]}" -c release --product SillMenuBar --triple "$arch-apple-macosx" --scratch-path "$bin/$arch" --show-bin-path)/SillMenuBar" "$bin/SillMenuBar-$arch"
     done
     lipo -create "$bin/SillMenuBar-arm64" "$bin/SillMenuBar-x86_64" -output "$bin/SillMenuBar"
 else
-    swift build -c release --product SillMenuBar
-    bin="$(swift build -c release --product SillMenuBar --show-bin-path)"
+    "${swift_build[@]}" -c release --product SillMenuBar
+    bin="$("${swift_build[@]}" -c release --product SillMenuBar --show-bin-path)"
 fi
 app=.build/Sill.app
 stage=.build/Sill.app.partial      # assembled aside, so a failed run never leaves half a bundle

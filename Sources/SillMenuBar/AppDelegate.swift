@@ -1,5 +1,6 @@
 import AppKit
 import SillHostCore
+import SillViewerKit
 
 /// Sill.app: the Mac host as a menu bar app. The same StreamCoordinator as the CLI, under the
 /// AppKit loop the virtual display needs, with a status item for what it is doing, Settings for
@@ -18,8 +19,10 @@ import SillHostCore
 /// runs NSApplication and its main queue is the main thread. The host core may not: the CLI's
 /// dispatchMain drains the main queue on a worker thread, where that call traps.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     let model = AppModel()
+    private lazy var viewer = ViewerWindows(localHostID: model.remote?.identity?.macID,
+                                            recognitionKey: model.remote?.identity?.recognitionKey)
     private var statusItem: StatusItemController?
     private var settingsWindow: SettingsWindowController?
     private var logWindow: LogWindowController?
@@ -47,6 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.onPresentation = { [weak item] p in item?.show(p) }
         model.showSettings = { [weak self] tab in self?.showSettings(tab: tab) }
         model.settingsWindowForTests = { [weak self] in self?.settingsWindow }
+        model.showDevices = { [weak self] in self?.viewer.showDevices() }
+        // For UI tests and screenshots: a menu bar item can't be clicked from a script.
+        if CommandLine.arguments.contains("--show-devices") { DispatchQueue.main.async { [weak self] in self?.viewer.showDevices() } }
         model.showLog = { [weak self] in self?.showLog() }
         // An offer can come from a device's request (its ask at the home door, or kind 21), and the
         // cable notice from a device pairing over the cable, each on a main-actor hop: showing a
@@ -140,6 +146,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
         return .terminateLater
+    }
+
+    @objc func showDevices(_ sender: Any?) { viewer.showDevices() }
+    @objc func toggleExactKeys(_ sender: Any?) { viewer.toggleExactKeys() }
+    @objc func toggleCaptureKeyboard(_ sender: Any?) { viewer.toggleCaptureKeyboard() }
+    @objc func viewerFullScreen(_ sender: Any?) { viewer.toggleFullScreen() }
+    @objc func disconnectViewer(_ sender: Any?) { viewer.disconnect() }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleExactKeys(_:)): item.state = viewer.exactKeys ? .on : .off; return viewer.hasActiveStream
+        case #selector(toggleCaptureKeyboard(_:)): item.state = viewer.capturesKeyboard ? .on : .off; return viewer.hasActiveStream
+        case #selector(viewerFullScreen(_:)), #selector(disconnectViewer(_:)): return viewer.hasActiveStream
+        default: return true
+        }
     }
 
     // MARK: Windows
