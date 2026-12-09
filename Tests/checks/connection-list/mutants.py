@@ -2,7 +2,7 @@
 make it fail. usage: mutants.py WORKTREE"""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
-F = os.path.join(WT, "iOSClient/ConnectionList.swift")
+F = os.path.join(WT, "Sources/SillClientCore/ConnectionList.swift")
 MUTANTS = [
     # The style: tiles by default (Noah, 2026-10-27), a stored choice always wins.
     ("the list by default again (main before 2026-10-27)", "static let defaultStyle: Style = .tiles",
@@ -142,7 +142,7 @@ for name, old, new in MUTANTS:
     with tempfile.TemporaryDirectory() as t:
         mf = os.path.join(t, "ConnectionList.swift"); open(mf, "w").write(src.replace(old, new, 1))
         exe = os.path.join(t, "c")
-        subprocess.run(["swiftc", "-O", mf, os.path.join(WT, "iOSClient/KeyframeRecovery.swift"), os.path.join(HERE, "main.swift"),
+        subprocess.run(["swiftc", "-O", mf, os.path.join(WT, "Sources/SillClientCore/KeyframeRecovery.swift"), os.path.join(HERE, "main.swift"),
                         "-o", exe], capture_output=True, text=True)
         if not os.path.exists(exe): print(f"{name}: did not compile"); continue
         r = subprocess.run([exe], capture_output=True, text=True, timeout=60)

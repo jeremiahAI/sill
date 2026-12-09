@@ -1,5 +1,5 @@
 #!/bin/bash
-# TourPolicy (iOSClient/TourPolicy.swift), the first-run tour's rules on their own: the basics' steps and
+# TourPolicy (Sources/SillClientCore/TourPolicy.swift), the first-run tour's rules on their own: the basics' steps and
 # targets per layout, What's New owed apart from them, when the tour shows by itself (the beat, a touch or
 # input since the picture, a turn), memory, the tour's version (0.7: 0.6's basics kept, What's New once), runs,
 # a rotation mid-run, the crease, the card's width and place (pinned at the Duo's four sizes and the iPhone SE's
@@ -14,7 +14,7 @@
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/../common.sh"
 if [ "${1:-}" = "--mutants" ]; then run_mutants python3 "$here/mutants.py" "$root"; exit; fi
-swiftc -O iOSClient/TourPolicy.swift iOSClient/PhonePortraitLayout.swift iOSClient/DuoPosture.swift iOSClient/TouchHold.swift \
-  iOSClient/PhoneKeyRow.swift iOSClient/PhoneKeyboardLift.swift iOSClient/FullScreenPolicy.swift iOSClient/PointerPresence.swift iOSClient/AppIconChoice.swift \
+swiftc -O Sources/SillClientCore/TourPolicy.swift Sources/SillClientCore/PhonePortraitLayout.swift Sources/SillClientCore/DuoPosture.swift Sources/SillClientCore/TouchHold.swift \
+  Sources/SillClientCore/PhoneKeyRow.swift iOSClient/PhoneKeyboardLift.swift Sources/SillClientCore/FullScreenPolicy.swift Sources/SillClientCore/PointerPresence.swift iOSClient/AppIconChoice.swift \
   Sources/StreamProtocol/VirtualDesktopWords.swift "$here/main.swift" -o "$out/check"
 "$out/check"

@@ -5,7 +5,7 @@ usage: mutants.py WORKTREE"""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
 STROKES = "Sources/SillHost/KeyStrokes.swift"
-CHORDS = "iOSClient/KeyChords.swift"
+CHORDS = "Sources/SillClientCore/KeyChords.swift"
 ISO = "Sources/StreamProtocol/ISOKeys.swift"
 UP = "        } else {\n            down[usage] = nil\n            flags = heldFlags\n        }\n"
 MOD = "            down[usage] = isDown ? device : nil\n            flags = heldFlags\n"

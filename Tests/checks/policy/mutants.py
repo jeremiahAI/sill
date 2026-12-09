@@ -4,7 +4,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "policy")   # the mutants' sources and binaries
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/DiscoveryPolicy.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/DiscoveryPolicy.swift")
 orig = open(SRC).read()
 MUTANTS = {
     "P1 first path interface wins": ("guard let first = each.first, each.allSatisfy({ $0 == first }) else { return nil }",

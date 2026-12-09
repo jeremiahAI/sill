@@ -1,5 +1,5 @@
 #!/bin/bash
-# DuoPosture (iOSClient/DuoPosture.swift) on its own: the iPhone Duo's posture and the layout rules
+# DuoPosture (Sources/SillClientCore/DuoPosture.swift) on its own: the iPhone Duo's posture and the layout rules
 # that follow from it (docs/iphone-duo-plan.md): the poses as the iOS 27.1 simulator reported them,
 # the fold's band, the laptop pose's split at the real fold and open flat's at the picture's shape,
 # the book pose's bar clear of the fold, one page for a card, the connect column and the pairing
@@ -9,5 +9,5 @@
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/../common.sh"
 if [ "${1:-}" = "--mutants" ]; then run_mutants python3 "$here/mutants.py"; exit; fi
-swiftc -O iOSClient/DuoPosture.swift "$here/main.swift" -o "$out/check"
+swiftc -O Sources/SillClientCore/DuoPosture.swift "$here/main.swift" -o "$out/check"
 "$out/check"

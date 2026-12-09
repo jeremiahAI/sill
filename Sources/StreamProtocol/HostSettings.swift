@@ -200,6 +200,9 @@ public struct LinkReport: Codable, Hashable, Sendable {
 /// its own (`away`, `link` and `sessionPaired` are the connection's, and so are `settings.bitrate`
 /// and `settings.captureScale` on a host that sends `away`).
 public struct HostSettingsState: Codable, Hashable, Sendable {
+    /// Host OS; absent on older macOS hosts.
+    public var os: String?
+    public var effectiveOS: String { os ?? "macos" }
     /// The target: a change still waiting for its restart is already reported, because the Mac's
     /// menu checks it too. `bitrate` and `captureScale` are the quality this connection's controls
     /// set: the away quality for a connection the Mac counts as away (`away.thisConnectionAway`),
@@ -248,7 +251,8 @@ public struct HostSettingsState: Codable, Hashable, Sendable {
     public init(settings: StreamSettings, persistent: Bool, virtualDisplayAvailable: Bool,
                 virtualDisplayNote: String? = nil, softwareEncoder: Bool, stream: RunningStream? = nil,
                 answering: Int? = nil, away: AwayQuality? = nil, link: LinkReport? = nil, audioNote: String? = nil,
-                sessionPaired: Bool? = nil) {
+                sessionPaired: Bool? = nil, os: String? = nil) {
+        self.os = os
         self.settings = settings; self.persistent = persistent
         self.virtualDisplayAvailable = virtualDisplayAvailable; self.virtualDisplayNote = virtualDisplayNote
         self.softwareEncoder = softwareEncoder; self.stream = stream; self.answering = answering

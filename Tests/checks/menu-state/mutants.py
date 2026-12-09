@@ -2,7 +2,7 @@
 with the check by build.sh and must make it fail. usage: mutants.py WORKTREE"""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
-F = os.path.join(WT, "iOSClient/MacMenuState.swift")
+F = os.path.join(WT, "Sources/SillClientCore/MacMenuState.swift")
 MUTANTS = [
     ("stale not disabling the rows", "enabled: item.enabled != false && !stale && item.id != nil,", "enabled: item.enabled != false && item.id != nil,"),
     ("separators kept doubled", "if !section.isEmpty { out.append(section) }\n                section = []", "out.append(section)\n                section = []"),

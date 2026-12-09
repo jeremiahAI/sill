@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import SwiftUI
 import UIKit
 import StreamProtocol
@@ -263,12 +264,7 @@ struct HostSettingsPanel: View {
     private static let filesRowsID = "files"
     /// `UIAccessibility.isVoiceOverRunning`; DEBUG `-SillVoiceOver 1` says it is, for the harness's
     /// photos of the group's VoiceOver footnote.
-    static var voiceOverRunning: Bool {
-        #if DEBUG
-        if UserDefaults.standard.bool(forKey: "SillVoiceOver") { return true }
-        #endif
-        return UIAccessibility.isVoiceOverRunning
-    }
+    static var voiceOverRunning: Bool { Platform.voiceOverRunning }
     /// A Mac running the iPad app, where Keys has Send ⌘ Shortcuts to ‹Mac› (MacKeyCommands.offered) and there is no
     /// Touch Mode (TouchMode.offered); DEBUG `-SillSettingsMac 1` says it is, for a photo of the pane as a Mac shows it
     /// on a simulator (nothing else acts as on a Mac).

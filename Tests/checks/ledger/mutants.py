@@ -1,4 +1,4 @@
-"""Mutants of the device's settings ledger (iOSClient/HostSettingsLedger.swift) and of the merge it
+"""Mutants of the device's settings ledger (Sources/SillClientCore/HostSettingsLedger.swift) and of the merge it
 uses in Sources/StreamProtocol/HostSettings.swift, the sound's seventh field, Direct Wireless's rule 10, the
 Virtual Desktop's eighth field and rule 11, and Open Apps on the Virtual Desktop's ninth field and the Apps list's
 rule among them: each must compile and fail the ledger check (main.swift).
@@ -8,7 +8,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))
 OUT = os.path.join(ROOT, ".build", "checks", "ledger")
 os.makedirs(OUT, exist_ok=True)
-LEDGER = "iOSClient/HostSettingsLedger.swift"
+LEDGER = "Sources/SillClientCore/HostSettingsLedger.swift"
 WIRE = "Sources/StreamProtocol/HostSettings.swift"
 MUTANTS = {
     "L1 rule 9: Send Audio sent to a host without sound": (LEDGER,

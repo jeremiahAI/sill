@@ -1,5 +1,5 @@
 #!/bin/bash
-# PointerPresence (iOSClient/PointerPresence.swift) on its own: what the device's one pointer sprite
+# PointerPresence (Sources/SillClientCore/PointerPresence.swift) on its own: what the device's one pointer sprite
 # shows, row by row of docs/pointer-visibility-plan.md's "What the device draws" (the Mac's pointer,
 # the portrait trackpad's, never the Pencil's by default, both flips); when a report from the Mac
 # (kind 26) is fresh; the network queue's feed (who has the pointer, the anchor's newest-wins,
@@ -10,5 +10,5 @@
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/../common.sh"
 if [ "${1:-}" = "--mutants" ]; then run_mutants python3 "$here/mutants.py" "$root"; exit; fi
-swiftc -O iOSClient/PointerPresence.swift "$here/main.swift" -o "$out/check"
+swiftc -O Sources/SillClientCore/PointerPresence.swift "$here/main.swift" -o "$out/check"
 "$out/check"

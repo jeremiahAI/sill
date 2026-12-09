@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import SwiftUI
 import UIKit
 import UIKit.UIGestureRecognizerSubclass
@@ -2830,4 +2831,16 @@ final class ScrollMomentum: NSObject {
         }
         onStep?(CGPoint(x: velocity.x * dt, y: velocity.y * dt))
     }
+}
+
+extension StreamClient {
+    /// What the stream's surfaces need of this client for a Pencil.
+    var penLink: PenLink {
+        PenLink(asPen: { [weak self] in self?.pencilAsPen ?? false },
+                send: { [weak self] in self?.sendPen($0) },
+                touching: { [weak self] in self?.pencilTouching($0, at: $1) },
+                fingersSilent: { [weak self] in self?.fingersSilent(strokeBeganAt: $0) ?? false },
+                settings: { Self.pencilSettings })
+    }
+
 }

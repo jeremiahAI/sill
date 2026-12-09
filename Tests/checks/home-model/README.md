@@ -6,6 +6,6 @@ The old table in `Tests/checks/README.md` listed this check 3 times, merges havi
 
 **Checks:** the home rules against the wire's own values (its strings, a real kind 20, a real TXT tag), then pairing at home walked end to end as StreamClient chains the rules, a look-alike under a saved Mac's name included, a real signed kind 18 replayed on another Mac's connection, the reconnect meeting a door that now asks devices to pair, and the cable pulled (2026-10-27): a result's record read from NWBrowser's own metadata (none, an empty record, a bare `p`) and kept while the Mac stays listed, a record that comes, a Mac gone back to a plain door, another service with an empty record under its name once the browser is made again; with `PairingWindow.swift`, the card's words against the Mac's quiet rule
 
-**Compiles:** `iOSClient/DiscoveryPolicy.swift`, `SavedMacs.swift`, `GoodbyePolicy.swift` and `Sources/SillHost/PairingWindow.swift` with `Sources/StreamProtocol` (`module.txt`)
+**Compiles:** `Sources/SillClientCore/DiscoveryPolicy.swift`, `SavedMacs.swift`, `GoodbyePolicy.swift` and `Sources/SillHost/PairingWindow.swift` with `Sources/StreamProtocol` (`module.txt`)
 
-**Compiles:** `iOSClient/DiscoveryPolicy.swift`, `SavedMacs.swift`, `GoodbyePolicy.swift` and `Sources/SillHost/PairingWindow.swift` (with `OriginPolicy.swift` and `DoorPolicy.swift`, which its AskLimits uses) with `Sources/StreamProtocol` (`module.txt`)
+**Compiles:** `Sources/SillClientCore/DiscoveryPolicy.swift`, `SavedMacs.swift`, `GoodbyePolicy.swift` and `Sources/SillHost/PairingWindow.swift` (with `OriginPolicy.swift` and `DoorPolicy.swift`, which its AskLimits uses) with `Sources/StreamProtocol` (`module.txt`)

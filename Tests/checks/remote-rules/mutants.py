@@ -2,8 +2,8 @@
 make at least one check FAIL. The VM ones are the remembered VPN addresses' (2026-11-11, vpnmemory.swift)."""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
-D = os.path.join(WT, "iOSClient/DiscoveryPolicy.swift"); R = os.path.join(WT, "iOSClient/RemoteDialPolicy.swift")
-S = os.path.join(WT, "iOSClient/SavedMacs.swift")
+D = os.path.join(WT, "Sources/SillClientCore/DiscoveryPolicy.swift"); R = os.path.join(WT, "Sources/SillClientCore/RemoteDialPolicy.swift")
+S = os.path.join(WT, "Sources/SillClientCore/SavedMacs.swift")
 M = [
     (D, "remote rows at once", "guard localNetworkDenied || now >= searchingSince + networkFirst else { return [] }", "guard true else { return [] }"),
     (D, "remote rows beside a listed Mac", "return saved.filter { !listedIDs.contains($0.macID) }", "return saved"),

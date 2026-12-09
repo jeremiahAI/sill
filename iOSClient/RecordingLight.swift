@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import SwiftUI
 
 /// Over the picture while this window records the stream (#284, docs/recording-plan.md; #303's RecordingBadge):

@@ -5,6 +5,7 @@ let package = Package(
     name: "Sill",
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
+        .library(name: "SillClientCore", targets: ["SillClientCore"]),
         .library(name: "StreamProtocol", targets: ["StreamProtocol"]),
         // The sound's code both apps share: AAC-ELD's encoder and decoder, the packetizer and the
         // playout. The iOS project links it beside StreamProtocol; SillHostCore depends on it.
@@ -17,7 +18,13 @@ let package = Package(
         // No product for SillHostCore: the iOS project links this package and must never see it.
     ],
     targets: [
+        .testTarget(
+            name: "WireFixtureTests", dependencies: ["StreamProtocol", "SillClientCore"], path: "Tests",
+            exclude: ["checks", "duorig", "keyrig", "touchrig", "update-harness"],
+            sources: ["WireFixtureTests.swift", "ClientCoreTests.swift"], resources: [.copy("Fixtures/wire")]
+        ),
         .target(name: "StreamProtocol"),
+        .target(name: "SillClientCore", dependencies: ["StreamProtocol", "SillAudio"]),
         // AudioToolbox and Foundation only, and nothing of the wire, so the checks and the sound's
         // harness compile its files as they are (Tests/checks/audio-*, Scripts/audio).
         .target(name: "SillAudio"),

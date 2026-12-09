@@ -1,3 +1,6 @@
+#if canImport(SillClientCore)
+@_spi(iOSApp) import SillClientCore
+#endif
 import CoreGraphics
 import Foundation
 

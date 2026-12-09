@@ -6,7 +6,7 @@ ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "settings-pane")  # the mutants' sources and binaries
 os.makedirs(OUT, exist_ok=True)
 SRC = os.path.join(ROOT, "iOSClient/SettingsPane.swift")
-DUO = os.path.join(ROOT, "iOSClient/DuoPosture.swift")
+DUO = os.path.join(ROOT, "Sources/SillClientCore/DuoPosture.swift")
 orig = open(SRC).read()
 MUTANTS = {
     # The numbers.

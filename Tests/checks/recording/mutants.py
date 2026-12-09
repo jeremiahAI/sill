@@ -8,9 +8,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import module
 
 os.environ["SILL_CHECK_STOP_EARLY"] = "1"
-R = "iOSClient/RecordingPolicy.swift"
-C = "iOSClient/RecordingClock.swift"
-S = "iOSClient/RecordedSound.swift"
+R = "Sources/SillClientCore/RecordingPolicy.swift"
+C = "Sources/SillClientCore/RecordingClock.swift"
+S = "Sources/SillClientCore/RecordedSound.swift"
 M = [
     # Rule 1: offered.
     ("the count from 4", R, "    static let countFrom = 3\n", "    static let countFrom = 4\n"),

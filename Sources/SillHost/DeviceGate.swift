@@ -102,6 +102,8 @@ package enum DeviceGate {
         var line = "Client hello: \(name.isEmpty ? endpoint : name), "
         line += v.isEmpty ? "no version" : "Sill \(v)" + (build.isEmpty ? "" : " (\(build))")
         if let p = hello.protocol { line += ", protocol \(p)" }
+        if let platform = hello.platform { line += ", platform \(SafeText.label(platform, limit: 32))" }
+        if let keys = hello.keys { line += ", keys \(SafeText.label(keys, limit: 32))" }
         if !name.isEmpty { line += " (\(endpoint))" }
         return line
     }

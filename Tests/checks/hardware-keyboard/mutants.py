@@ -5,7 +5,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "hardware-keyboard")
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/HardwareKeyboardPolicy.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/HardwareKeyboardPolicy.swift")
 orig = open(SRC).read()
 MUTANTS = [
     ("M1 a keyboard's hold with something open", "var wantsAutomatic: Bool { onScreen && attached && takers.isEmpty }",

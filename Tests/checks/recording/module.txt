@@ -1,7 +1,7 @@
 # Compiled as one module by ../module.py with main.swift: the device's rules for recording the stream (#284),
 # KeyframeRecovery for its `answerWait`, and SillDocuments, the one owner of Documents.
-iOSClient/RecordingPolicy.swift
-iOSClient/RecordingClock.swift
-iOSClient/RecordedSound.swift
-iOSClient/KeyframeRecovery.swift
-iOSClient/SillDocuments.swift
+Sources/SillClientCore/RecordingPolicy.swift
+Sources/SillClientCore/RecordingClock.swift
+Sources/SillClientCore/RecordedSound.swift
+Sources/SillClientCore/KeyframeRecovery.swift
+Sources/SillClientCore/SillDocuments.swift

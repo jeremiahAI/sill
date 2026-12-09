@@ -6235,7 +6235,7 @@ package final class StreamCoordinator {
                                       away: away,
                                       link: link,
                                       audioNote: t.sendAudio ? s.audio?.note : nil,
-                                      sessionPaired: sessionPaired(id))
+                                      sessionPaired: sessionPaired(id), os: "macos")
         state.virtualDesktopState = virtualDesktopState(target: t, snapshot: s, viewport: viewports[id])
         return state
     }

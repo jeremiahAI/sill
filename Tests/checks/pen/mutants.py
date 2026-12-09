@@ -4,7 +4,7 @@ usage: mutants.py WORKTREE"""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
 TABLET = "Sources/SillHost/PenTablet.swift"
-STROKES = "iOSClient/PenStrokes.swift"
+STROKES = "Sources/SillClientCore/PenStrokes.swift"
 MODE = "guard switchOn, connected, let takes = hostPencil else { return false }"
 FORCE = "guard maximum > 0, force.isFinite, maximum.isFinite else { return 0 }"
 LEAVE = "guard stroke == nil, !hovering, canHover, told else { return false }"

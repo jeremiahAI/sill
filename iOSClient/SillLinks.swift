@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import Foundation
 
 /// Where Sill sends people outside the app: Sill's addresses on the web, written once, and its App

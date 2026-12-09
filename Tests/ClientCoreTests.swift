@@ -1,0 +1,95 @@
+import Foundation
+import Network
+import XCTest
+import StreamProtocol
+@_spi(iOSApp) @testable import SillClientCore
+
+final class ClientCoreTests: XCTestCase {
+    private final class RecordingLink: SillLink {
+        var peerFingerprint: Data? = Data(repeating: 7, count: 32)
+        var alpn: String? = "sill/1"
+        var sent: [(Data, SillLane)] = []
+        var completions: [(Error?) -> Void] = []
+        var closeReason: String?
+        var receive: ((StreamHeader, Data) -> Void)?
+        func send(_ message: StreamMessage, lane: SillLane, completion: @escaping (Error?) -> Void) {
+            sent.append((message.serialized(), lane)); completions.append(completion)
+        }
+        func messages(stillReads: @escaping () -> Bool, onBytes: @escaping (Int) -> Void,
+                      onMessage: @escaping (StreamHeader, Data) -> Void, onEnd: @escaping (SillLinkEnd) -> Void) {
+            receive = { header, data in
+                guard stillReads() else { return }
+                onBytes(StreamMessage.headerLength + data.count); onMessage(header, data)
+            }
+        }
+        func close(reason: String) { closeReason = reason }
+        func finishSends() {
+            let work = completions; completions = []; work.forEach { $0(nil) }
+        }
+    }
+    private func frame(_ n: Int) -> Data {
+        StreamMessage(kind: .input, timestamp: Double(n), isKeyframe: false,
+                      payload: try! {
+                          let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+                          return try encoder.encode(InputEvent.key(hidUsage: UInt16(n), down: true, modifiers: 0))
+                      }()).serialized()
+    }
+
+    func testLinkPreservesFramingAndLanes() throws {
+        let link: any SillLink = RecordingLink()
+        let recording = try XCTUnwrap(link as? RecordingLink)
+        let bytes = frame(6)
+        link.sendFramed(bytes, lane: .input, completion: { XCTAssertNil($0) })
+        XCTAssertEqual(recording.sent.first?.0, bytes)
+        XCTAssertEqual(recording.sent.first?.1, .input)
+        for lane in [SillLane.control, .input, .video, .audio] { link.send(.ping, payload: Data([1]), lane: lane) }
+        XCTAssertEqual(recording.sent.map(\.1), [.input, .control, .input, .video, .audio])
+        XCTAssertEqual(link.alpn, "sill/1")
+        XCTAssertEqual(link.peerFingerprint?.count, 32)
+        link.close(reason: "finished")
+        XCTAssertEqual(recording.closeReason, "finished")
+        recording.finishSends()
+    }
+
+    func testHandoverFencesKeepInputOrderWithoutSockets() throws {
+        // Connections identify routes only. They are never started and open no sockets.
+        let old = NWConnection(host: "127.0.0.1", port: 7455, using: .tcp)
+        let new = NWConnection(host: "127.0.0.1", port: 7456, using: .tcp)
+        let first = RecordingLink(), second = RecordingLink()
+        let session = SessionLink(makeTransport: { $0 === old ? first : second })
+        session.connection = old
+        session.send(frame(1))
+        let nonce = Data([8, 9, 10])
+        let fence = StreamMessage(kind: .ping, timestamp: 42, isKeyframe: false, payload: nonce).serialized()
+        session.handOver(from: old, to: new, fencePing: fence, nonce: nonce)
+        session.send(frame(2)); session.send(frame(3))
+        XCTAssertEqual(first.sent.map(\.0), [frame(1), fence])
+        XCTAssertTrue(second.sent.isEmpty)
+        XCTAssertEqual(session.inputsOnSession, 2)
+        XCTAssertNil(session.fenceReturned(Data([0]), on: old))
+        let released = try XCTUnwrap(session.fenceReturned(nonce, on: old))
+        XCTAssertTrue(released.clear)
+        XCTAssertEqual(released.close.count, 1)
+        XCTAssertEqual(second.sent.map(\.0), [frame(2), frame(3)])
+        session.send(frame(4))
+        XCTAssertEqual(second.sent.map(\.0), [frame(2), frame(3), frame(4)])
+        first.finishSends(); second.finishSends()
+        XCTAssertTrue(session.pendingBytes.values.allSatisfy { $0 == 0 })
+    }
+
+    func testHoldAdoptsBeforeLaterInputWithoutSockets() throws {
+        let old = NWConnection(host: "127.0.0.1", port: 7455, using: .tcp)
+        let new = NWConnection(host: "127.0.0.1", port: 7456, using: .tcp)
+        let transport = RecordingLink()
+        let session = SessionLink(makeTransport: { _ in transport })
+        session.connection = old
+        XCTAssertTrue(session.hold(old))
+        session.send(frame(1)); session.send(frame(2))
+        XCTAssertTrue(transport.sent.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(session.adopt(new)).clear)
+        session.send(frame(3))
+        XCTAssertEqual(transport.sent.map(\.0), [frame(1), frame(2), frame(3)])
+        XCTAssertEqual(session.inputsOnSession, 3)
+        transport.finishSends()
+    }
+}

@@ -1,11 +1,11 @@
-"""Mutants of iOSClient/AwayCopy.swift: each must compile and fail the away-copy check (main.swift).
+"""Mutants of Sources/SillClientCore/AwayCopy.swift: each must compile and fail the away-copy check (main.swift).
 usage: mutants.py"""
 import os, subprocess, sys
 SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))
 OUT = os.path.join(ROOT, ".build", "checks", "away-copy")
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/AwayCopy.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/AwayCopy.swift")
 orig = open(SRC).read()
 MUTANTS = {
     "AC1 the header line at home too": [("guard let a = away, a.thisConnectionAway else { return nil }\n        if a.awayRunning {", "guard let a = away else { return nil }\n        if a.awayRunning {")],

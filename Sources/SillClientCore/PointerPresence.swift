@@ -1,0 +1,507 @@
+import CoreGraphics
+import Foundation
+
+// The pointer on the device (docs/pointer-visibility-plan.md §7). Noah, 2026-09-25: "When the Mac is
+// controlling the mouse pointer, it should show the real mouse pointer on the desktop on Sill. When
+// Sill is controlling the Mac, continue to hide the real pointer and only render the client side one
+// in portrait mode when the trackpad is used." So the one sprite shows the Mac's pointer while the Mac
+// (its own mouse or trackpad, or an app warping it) or another device moved it last, and this device's
+// own only on the portrait trackpad. The Mac tells where its pointer is with kind 26 (MacPointer),
+// sent to every device but the one moving it.
+//
+// Pure: Foundation and CoreGraphics only, so it is checked on its own with swiftc
+// (Tests/checks/pointer-presence). Four parts:
+// • PointerPresence (main): what the sprite shows, the trackpad's linger (Q1's flip), and the rules a
+//   report from the Mac is judged by.
+// • PointerFeedState (the network queue): who moved the pointer last as this device knows it, where
+//   the Mac's pointer is, the anchor, what this device sent in the last 3 s, and a hand-over's
+//   carry-over; PointerFeed keeps it under a lock for main to read.
+// • PadCursor (the portrait pad): where a stroke, and a move after the Mac moved the pointer,
+//   carry on from.
+// • TouchMode (#178): Direct Touch or Trackpad on the picture, who takes what lands on the picture in
+//   Trackpad mode, and the Settings panel's words.
+
+/// What the device's one pointer sprite shows (§7.2):
+///
+///     Who moved the pointer last             Layout      The sprite
+///     the Mac, or another device             any         the Mac's pointer while it is over the stream
+///     this device, the on-screen trackpad    portrait    this device's own, until another input takes over (Q1)
+///     this device, the on-screen trackpad    landscape   hidden
+///     this device, the picture as a          any         this device's own, as the on-screen trackpad's in
+///       trackpad (TouchMode.trackpad)                    portrait (`portrait` is true then: TouchMode.showsPointer)
+///     this device, a finger on the stream,   any         hidden
+///       typing, a hardware key, the iPad's
+///       own trackpad or mouse
+///     this device, the Pencil                any         hidden (Q2)
+///     this device, the Pencil hovering        any         this device's own while the Mac's cursor is an
+///       as a pen (kind 29)                                app's own (a drawing app's brush outline);
+///                                                         hidden over a standard cursor (Q2)
+///
+/// The last row is Hunter's (2026-10-14, docs/pencil-pressure-plan.md Q1): a Pencil hovering as a pen
+/// shows a drawing app's brush preview under it, and still no arrow, I-beam or hand anywhere else, as
+/// Q2 wants (the Mac says which, kind 50: `cursorIsAppOwn`). It hides as the tip lands (`.pencil`
+/// again: a stroke draws nothing under the tip) until the next hover.
+///
+/// Nothing shows while nothing streams. The shape is kind 14's in every row. A value; main thread.
+@_spi(iOSApp) public struct PointerPresence: Equatable {
+    /// Who moved the pointer last: this device, or the Mac or another device.
+    public enum Control: Equatable { case here, elsewhere }
+    /// What drew this device's own pointer.
+    public enum Origin: Equatable { case trackpad, pencil, penHover, none }
+
+    /// A new session: the Mac has the pointer until this device's first input (Q6).
+    public var control: Control = .elsewhere
+    /// The Mac's position from the last fresh report that was over the stream (a fraction of the
+    /// frame), and whether the last fresh report was.
+    public var mac: CGPoint?
+    public var macInside = false
+    /// This device's own pointer (written only by StreamClient.setOwnPointer), and what drew it.
+    public var own: CGPoint?
+    public var origin: Origin = .none
+    /// The laptop layout: inner or outer portrait.
+    public var portrait = false
+    /// Something streams (`client.active != .none`).
+    public var streaming = false
+    /// Q2: the Pencil draws no pointer, hovering or touching (the request, by its letter). True draws
+    /// it again, in any layout (the harness's `-SillPencilPointer 1`).
+    public var pencilShowsPointer = PointerPresence.pencilShowsPointerByDefault
+    /// The Mac's current cursor is an app's own, not one of macOS's standard ones (kind 50 said
+    /// `standard: false` for the kind 14 that made it the shape). False when nothing said so (a Mac
+    /// from before kind 50): a hovering Pencil then shows nothing, as Q2 has it.
+    public var cursorIsAppOwn = false
+    /// Q1: the trackpad's pointer stays until another input takes over: in the laptop layout it is the
+    /// only way to aim a tap. A number of seconds hides it that long after the last finger lifts.
+    public var trackpadLinger = PointerPresence.trackpadLingerByDefault
+    /// Fingers on the portrait pad, and when the last of them lifted (nil while one is down): only the
+    /// linger reads them.
+    public private(set) var fingersOnTrackpad = 0
+    public private(set) var trackpadLiftedAt: Double?
+
+    public static let pencilShowsPointerByDefault = false
+    public static let trackpadLingerByDefault: Double? = nil
+
+    /// Where the sprite's tip goes, a fraction of the frame, or nil to hide it.
+    public func sprite(now: Double) -> CGPoint? {
+        guard streaming else { return nil }
+        switch control {
+        case .elsewhere:
+            return macInside ? mac : nil
+        case .here:
+            switch origin {
+            case .trackpad:
+                guard portrait else { return nil }
+                if let ends = lingerEnds, now > ends { return nil }
+                return own
+            case .pencil:
+                return pencilShowsPointer ? own : nil
+            case .penHover:
+                return cursorIsAppOwn ? own : nil
+            case .none:
+                return nil
+            }
+        }
+    }
+
+    /// When the linger hides the trackpad's pointer, for the one timer that re-renders then; nil
+    /// while there is nothing to hide (no linger, a finger down, or the sprite not the pad's).
+    public var lingerEnds: Double? {
+        guard let linger = trackpadLinger, streaming, control == .here, origin == .trackpad, portrait,
+              let lifted = trackpadLiftedAt else { return nil }
+        return lifted + linger
+    }
+
+    /// This device's own pointer and what drew it: the pad's cursor, the Pencil's position, or nil (a
+    /// finger on the stream, typing, a key, the iPad's own pointer).
+    public mutating func setOwn(_ p: CGPoint?, from origin: Origin) {
+        own = p
+        self.origin = origin
+    }
+
+    /// How many fingers are on the portrait pad: the last one lifting starts the linger.
+    public mutating func fingers(_ n: Int, now: Double) {
+        let wasDown = fingersOnTrackpad > 0
+        fingersOnTrackpad = max(0, n)
+        if fingersOnTrackpad > 0 {
+            trackpadLiftedAt = nil
+        } else if wasDown {
+            trackpadLiftedAt = now
+        }
+    }
+
+    /// Who has the pointer and where the Mac's is, as the network queue's feed has them.
+    public mutating func follow(_ feed: PointerFeedState) {
+        control = feed.control
+        mac = feed.mac
+        macInside = feed.macInside
+    }
+
+    /// A key from the portrait key row hands the pointer to this device, as every input does, and
+    /// keeps what the sprite shows (§7.5: the key row never hides the arrow, as a key on a Mac never
+    /// hides its pointer). While the Mac, or another device, has the pointer, this is what this
+    /// device's own pointer becomes: the arrow where the Mac's shows (the trackpad's, the laptop
+    /// layout's only pointer), or none while the Mac's is off the stream. Nil while this device has
+    /// the pointer already: its own stays as it is. Without it the key would bring back the pad's
+    /// cursor from before the Mac took over, where the pointer no longer is.
+    public func ownForKeyRow() -> (own: CGPoint?, origin: Origin)? {
+        guard control == .elsewhere else { return nil }
+        guard macInside, let mac else { return (nil, .none) }
+        return (mac, .trackpad)
+    }
+
+    /// A new frame size (another source, an Aa resize) changes what a fraction means (§7.3): this
+    /// device's own pointer, only while it shows under this device's control, starts again in the
+    /// middle, and the Mac's pointer is moved there too, so the two agree (as before this plan). The
+    /// Mac's arrow needs nothing: the host's next report is in the new geometry. Nor does a hovering
+    /// Pencil's: its next hover says where it is, and a move to the middle would pull the Mac's
+    /// pointer away from under it.
+    public func recentresOnNewFrame(now: Double) -> Bool {
+        control == .here && own != nil && origin != .penHover && sprite(now: now) != nil
+    }
+
+    /// §3.3: a report (kind 26) counts only if the Mac had read every input this device sent on the
+    /// connection (`seen` at least what SessionLink counted; nil counts as 0) and no coalesced move is
+    /// still waiting to go out. Otherwise the Mac built it before it read this device's latest input.
+    public static func isFresh(seen: Int?, sentOnSession: Int, movePending: Bool) -> Bool {
+        !movePending && (seen ?? 0) >= sentOnSession
+    }
+
+    /// How close, on each axis, a report must come to a position of this device's own to be it (§7.3).
+    public static let restatementTolerance = 0.002
+
+    /// §7.3, the carry-over: a report over the stream within `restatementTolerance` of the anchor, or
+    /// of a position this device sent lately, is this device's own doing reported back.
+    public static func isRestatement(x: Double, y: Double, inside: Bool, anchor: CGPoint?, recent: [CGPoint]) -> Bool {
+        guard inside else { return false }
+        let near = { (p: CGPoint) in
+            abs(Double(p.x) - x) <= restatementTolerance && abs(Double(p.y) - y) <= restatementTolerance
+        }
+        return anchor.map(near) == true || recent.contains(where: near)
+    }
+
+    public init(
+        control: Control = .elsewhere,
+        mac: CGPoint? = nil,
+        macInside: Bool = false,
+        own: CGPoint? = nil,
+        origin: Origin = .none,
+        portrait: Bool = false,
+        streaming: Bool = false,
+        pencilShowsPointer: Bool = PointerPresence.pencilShowsPointerByDefault,
+        cursorIsAppOwn: Bool = false,
+        trackpadLinger: Double? = PointerPresence.trackpadLingerByDefault,
+        fingersOnTrackpad: Int = 0,
+        trackpadLiftedAt: Double? = nil
+    ) {
+        self.control = control
+        self.mac = mac
+        self.macInside = macInside
+        self.own = own
+        self.origin = origin
+        self.portrait = portrait
+        self.streaming = streaming
+        self.pencilShowsPointer = pencilShowsPointer
+        self.cursorIsAppOwn = cursorIsAppOwn
+        self.trackpadLinger = trackpadLinger
+        self.fingersOnTrackpad = fingersOnTrackpad
+        self.trackpadLiftedAt = trackpadLiftedAt
+    }
+}
+
+/// The network queue's half of the pointer (§7.3). Who moved it last, as this device knows it: its
+/// own input (every kind 8 it sends, coalesced moves included) makes it `.here`; a fresh report from
+/// the Mac (kind 26) makes it `.elsewhere`, with where the Mac's pointer is. The anchor, where a
+/// trackpad stroke carries on from, is the newer of this device's last pointer event and the Mac's
+/// last position over the stream. `reseeds` counts the reports after which the pad carries on from
+/// the anchor (PadCursor): each that took the pointer from this device, and each that moved the
+/// anchor while the Mac, or another device, had it. It only grows.
+///
+/// A hand-over (the session moving to a new connection: from AWDL to the network, to the cable and
+/// back) is a new device to the Mac, which reports the pointer to it at once, having read nothing on
+/// it (`seen` 0): fresh by the count, and it would show the Mac's arrow where this device left the
+/// pointer, in landscape too, at every move. So when this device had the pointer as the new
+/// connection took the session, and until its first input there (or news), a report within
+/// `PointerPresence.restatementTolerance` of the anchor or of a position it sent in the last 3 s is
+/// its own doing reported back, and changes nothing (the carry-over).
+///
+/// A value; PointerFeed keeps it under a lock.
+@_spi(iOSApp) public struct PointerFeedState: Equatable {
+    /// What this device sent, as the feed needs it: a pointer event's position (the anchor, and the
+    /// last 3 s), a scroll's location (the last 3 s), or anything else (a key, typed text).
+    public enum Sent: Equatable { case pointer(CGPoint), scroll(CGPoint), other }
+    /// What became of a report.
+    public enum Report: Equatable {
+        /// Built before the Mac read this device's latest input: dropped.
+        case stale
+        /// During a carry-over, this device's own position reported back: dropped.
+        case restatement
+        /// The Mac's, or another device's, news: the pointer is elsewhere. `tookOver` when it was this
+        /// device's; `changed` when anything the sprite follows changed.
+        case news(tookOver: Bool, changed: Bool)
+    }
+    public struct Recent: Equatable {
+        public let at: Double
+        public let point: CGPoint
+
+        public init(at: Double, point: CGPoint) { self.at = at; self.point = point }
+    }
+
+    public private(set) var control: PointerPresence.Control = .elsewhere
+    public private(set) var mac: CGPoint?
+    public private(set) var macInside = false
+    public private(set) var anchor: CGPoint?
+    public private(set) var reseeds = 0
+    public private(set) var carrying = false
+    public private(set) var recent: [Recent] = []
+
+    /// How long a position this device sent counts as its own, and how many are kept at most (moves
+    /// go out at 125 a second at most, scroll steps about as often).
+    public static let recentFor = 3.0
+    public static let recentLimit = 1_024
+
+    /// Every input this device sends (in StreamClient.sendInput's block on the network queue,
+    /// coalesced moves included). True when the pointer came here with it: main needs telling then.
+    public mutating func sent(_ input: Sent, now: Double) -> Bool {
+        let came = control != .here
+        control = .here
+        carrying = false
+        switch input {
+        case .pointer(let p):
+            anchor = p
+            remember(p, now: now)
+        case .scroll(let p):
+            remember(p, now: now)
+        case .other:
+            break
+        }
+        return came
+    }
+
+    /// A report (kind 26): `position` is where the Mac's pointer is over the stream (MacPointer's
+    /// `position`), nil when it is off it; `seen` is the report's, `sentOnSession` what SessionLink
+    /// counted, `movePending` whether a coalesced move still waits to go out. Judged by freshness,
+    /// then by the carry-over; news takes the pointer. News that takes the pointer from this
+    /// device, or moves the anchor, is a re-seed for the pad: a finger that landed while the Mac
+    /// had the pointer, and rests while the Mac's mouse moves it on, carries on from where it went
+    /// (the review, 2026-09-27). The Mac never reports to the device moving the pointer, and a
+    /// report built before it read this device's input is stale, so news always means someone else
+    /// moved it.
+    public mutating func report(at position: CGPoint?, seen: Int?, sentOnSession: Int, movePending: Bool, now: Double) -> Report {
+        guard PointerPresence.isFresh(seen: seen, sentOnSession: sentOnSession, movePending: movePending) else { return .stale }
+        if carrying, let p = position,
+           PointerPresence.isRestatement(x: Double(p.x), y: Double(p.y), inside: true, anchor: anchor, recent: recentPoints(now: now)) {
+            return .restatement
+        }
+        carrying = false
+        let tookOver = control == .here
+        let before = (control, mac, macInside)
+        let anchorBefore = anchor
+        control = .elsewhere
+        macInside = position != nil
+        if let position {
+            mac = position
+            anchor = position
+        }
+        if tookOver || anchor != anchorBefore { reseeds += 1 }
+        return .news(tookOver: tookOver, changed: before != (control, mac, macInside))
+    }
+
+    /// The session moved to a new connection (a hand-over). True when this device had the pointer:
+    /// its control carries over until its first input there.
+    public mutating func handedOver() -> Bool {
+        carrying = control == .here
+        return carrying
+    }
+
+    /// The session ended (tearDown): the Mac has the pointer, nowhere yet, with no anchor and
+    /// nothing sent. `reseeds` stays: a pad that saw an older count never takes a new session's for
+    /// its own.
+    public mutating func reset() {
+        control = .elsewhere
+        mac = nil
+        macInside = false
+        anchor = nil
+        carrying = false
+        recent = []
+    }
+
+    /// The positions this device sent in the last `recentFor` seconds.
+    public func recentPoints(now: Double) -> [CGPoint] {
+        recent.filter { now - $0.at <= Self.recentFor }.map(\.point)
+    }
+
+    private mutating func remember(_ p: CGPoint, now: Double) {
+        recent.removeAll { now - $0.at > Self.recentFor }
+        if recent.count >= Self.recentLimit { recent.removeFirst(recent.count - Self.recentLimit + 1) }
+        recent.append(Recent(at: now, point: p))
+    }
+
+    public init(
+        control: PointerPresence.Control = .elsewhere,
+        mac: CGPoint? = nil,
+        macInside: Bool = false,
+        anchor: CGPoint? = nil,
+        reseeds: Int = 0,
+        carrying: Bool = false,
+        recent: [Recent] = []
+    ) {
+        self.control = control
+        self.mac = mac
+        self.macInside = macInside
+        self.anchor = anchor
+        self.reseeds = reseeds
+        self.carrying = carrying
+        self.recent = recent
+    }
+}
+
+/// PointerFeedState under a lock: written on the network queue (StreamClient's sendInput block, its
+/// kind 26 handler and a move's hand-over), read by main (the presence, the anchor, the pad's
+/// re-seeds).
+@_spi(iOSApp) public final class PointerFeed {
+    private let lock = NSLock()
+    private var state = PointerFeedState()
+
+    public var current: PointerFeedState {
+        lock.lock(); defer { lock.unlock() }
+        return state
+    }
+
+    public func sent(_ input: PointerFeedState.Sent, now: Double) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return state.sent(input, now: now)
+    }
+
+    public func report(at position: CGPoint?, seen: Int?, sentOnSession: Int, movePending: Bool, now: Double) -> PointerFeedState.Report {
+        lock.lock(); defer { lock.unlock() }
+        return state.report(at: position, seen: seen, sentOnSession: sentOnSession, movePending: movePending, now: now)
+    }
+
+    public func handedOver() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return state.handedOver()
+    }
+
+    public func reset() {
+        lock.lock(); defer { lock.unlock() }
+        state.reset()
+    }
+}
+
+/// The portrait pad's virtual cursor (TrackpadView), a fraction of the frame clamped to 0…1, and
+/// the feed's `reseeds` it last saw (§7.3, §7.5). A stroke's first finger, and the pad joining a
+/// window, carry on from the anchor (`adopt`). A move, a click, a scroll or a drag first catches up
+/// (`catchUp`): when the Mac or another device took the pointer, or moved it on, since the pad last
+/// looked, it carries on from the anchor too, so a finger resting on the pad while the Mac's mouse
+/// moved the pointer carries on from the Mac's pointer instead of pulling it back to where the
+/// finger stopped or landed. The pad's moves are absolute, so its first after either lands at the
+/// anchor plus the finger's travel: a still Mac pointer does not jump.
+@_spi(iOSApp) public struct PadCursor: Equatable {
+    public private(set) var cursor = CGPoint(x: 0.5, y: 0.5)
+    public private(set) var reseedsSeen = 0
+
+    /// A stroke's first finger, or the pad joining a window: from the anchor when there is one.
+    public mutating func adopt(anchor: CGPoint?, reseeds: Int) {
+        if let anchor { cursor = Self.clamped(anchor) }
+        reseedsSeen = reseeds
+    }
+
+    /// Before a move, a click, a scroll or a drag reads the cursor: from the anchor when the
+    /// pointer was taken, or moved on by the Mac or another device, since the pad last looked.
+    public mutating func catchUp(anchor: CGPoint?, reseeds: Int) {
+        guard reseeds != reseedsSeen else { return }
+        adopt(anchor: anchor, reseeds: reseeds)
+    }
+
+    /// A finger's travel, as fractions of the frame; the cursor stops at the edges.
+    public mutating func move(dx: Double, dy: Double) {
+        cursor = Self.clamped(CGPoint(x: Double(cursor.x) + dx, y: Double(cursor.y) + dy))
+    }
+
+    public static func clamped(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: min(max(p.x, 0), 1), y: min(max(p.y, 0), 1))
+    }
+
+    public init() {}
+}
+
+/// How a finger on the picture reaches the Mac (issue #178; the Settings panel's This ‹device›, Touch Mode): Direct
+/// Touch, where the pointer goes where the finger touches (the picture's own input view, the default, as before the
+/// option), or Trackpad, the whole picture as the Mac's trackpad: the portrait trackpad's own surface
+/// (TrackpadView) laid over it, its pointer carried on from wherever it is (PadCursor) and this device's own arrow
+/// shown in every layout. This device's own, stored under `Sill.touchMode` (`-Sill.touchMode trackpad` for one run),
+/// never sent: nothing goes to the Mac that the on-screen trackpad does not already send.
+@_spi(iOSApp) public enum TouchMode: String, CaseIterable, Equatable, Sendable {
+    case direct
+    case trackpad
+
+    public static let defaultsKey = "Sill.touchMode"
+
+    /// The segmented control's words.
+    public var title: String {
+        switch self {
+        case .direct: "Direct Touch"
+        case .trackpad: "Trackpad"
+        }
+    }
+
+    /// What `Sill.touchMode` holds: "trackpad" is Trackpad, and anything else, nothing included, Direct Touch.
+    public static func stored(_ raw: String?) -> TouchMode {
+        raw.flatMap(TouchMode.init(rawValue:)) ?? .direct
+    }
+
+    /// Whether the sprite may show this device's own trackpad pointer (`PointerPresence.portrait`, through
+    /// StreamClient.setPointerLayout): in the laptop layouts, whose on-screen trackpad it is (`isPortrait`, false
+    /// while full screen hides that trackpad), and in every layout while the picture itself is a trackpad, full
+    /// screen included.
+    public static func showsPointer(isPortrait: Bool, mode: TouchMode) -> Bool {
+        isPortrait || mode == .trackpad
+    }
+
+    // MARK: Who takes what lands on the picture in Trackpad mode
+
+    /// What reaches the trackpad over the picture, as UIKit tells it apart: a touch by its kind (`UITouch.TouchType`:
+    /// a finger; the Apple Pencil; a click of a trackpad or mouse connected to an iPad, iPadOS's pointer), or an event
+    /// that carries no touch (`UIEvent.EventType`: the pointer or the Pencil hovering, a trackpad's or a wheel's
+    /// scroll, a trackpad's pinch or rotation).
+    public enum Arrival: CaseIterable, Equatable, Sendable { case finger, pencil, pointerClick, hover, scroll, transform }
+    /// Who takes it: the trackpad, or the picture's own input view under it, which takes it as in Direct Touch.
+    public enum Taker: Equatable, Sendable { case trackpad, picture }
+
+    /// Only a finger is the trackpad's (the review's decision 4, 2026-11-18: the Apple Pencil and a connected
+    /// trackpad or mouse stay absolute). The Pencil clicks and drags where it touches, and iPadOS's pointer clicks,
+    /// drags, hovers and scrolls where it is, on the picture as in Direct Touch; the surface over it hands their
+    /// touches on and lets their events through. A trackpad's pinch and rotation go through as well: the picture
+    /// does nothing with them yet, and a pinch for the Mac (#261) will find them there.
+    public static func taker(_ arrival: Arrival) -> Taker {
+        arrival == .finger ? .trackpad : .picture
+    }
+
+    /// Under the Settings panel's Touch Mode, for ‹Mac› (its name, or "the Mac") and this ‹device› ("iPad" or
+    /// "iPhone"): what each mode does (the review's words, 2026-11-18); that a pinch zooms nothing in Trackpad mode,
+    /// while the trackpad lies over the picture; and on an iPad, that the Pencil and a connected trackpad keep
+    /// clicking where they point (`taker`).
+    public static func footnote(mac: String, device: String) -> String {
+        "Direct Touch: tap what you want to click. Trackpad: the whole picture works as \(mac)’s trackpad. Drag to move the pointer, tap to click, tap with two fingers to right-click, touch and hold then drag to drag, and drag two fingers to scroll."
+            + " In Trackpad mode, a pinch doesn’t zoom the picture."
+            + (device == "iPad" ? " The Apple Pencil and a connected trackpad still click where they point." : "")
+    }
+
+    /// Whether Settings offers Touch Mode: on an iPhone and an iPad, never on a Mac running the iPad app, which has no
+    /// touch screen: its mouse's and trackpad's clicks are iPadOS's pointer there, which the pad over the picture hands
+    /// on to the picture in Trackpad mode too (`taker`), so the mode would change nothing but the arrow drawn.
+    public static func offered(isiOSAppOnMac: Bool) -> Bool { !isiOSAppOnMac }
+
+    // MARK: The rows that are Direct Touch's
+
+    /// Whether Hold, Then Drag (TouchHold, #292) and Follow the Pointer (StreamZoom.FollowPointer, #327) act in `mode`,
+    /// and so whether Settings shows their switches enabled: in Direct Touch alone. In Trackpad mode the pad over the
+    /// picture takes every finger (`taker`), with a trackpad's own touch and hold, then drag, so the picture's hold
+    /// never runs; and no pinch reaches the picture, whose zoom the change of mode gave back whole, so the pointer
+    /// has no zoomed picture to move or to slow down for. Each switch keeps its value, and acts again in Direct Touch.
+    public static func directTouchRowsAct(_ mode: TouchMode) -> Bool { mode == .direct }
+
+    /// After Hold, Then Drag's footnote, in Trackpad mode (`directTouchRowsAct`).
+    public static let holdThenDragInTrackpadMode = "In Trackpad mode, touch and hold, then drag, always drags, as on a trackpad."
+    /// After Follow the Pointer's footnote, in Trackpad mode.
+    public static let followPointerInTrackpadMode = "In Trackpad mode, a pinch doesn’t zoom the picture, so it has nothing to follow."
+}

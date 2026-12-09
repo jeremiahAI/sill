@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import SwiftUI
 import Combine
 import StreamProtocol

@@ -37,6 +37,9 @@ public struct MacAddress: Codable, Hashable, Sendable {
 /// Inside kind 18: who this Mac is and how to reach it from afar. Nothing here is secret: whoever
 /// can connect at all already shares a network with the Mac.
 public struct MacInfo: Codable, Hashable, Sendable {
+    /// Host OS; absent on older macOS hosts. Covered by the signature.
+    public var os: String?
+    public var effectiveOS: String { os ?? "macos" }
     /// 1.
     public var v: Int
     /// 16 Crockford characters, `MacID.make(fingerprint)`.
@@ -55,7 +58,8 @@ public struct MacInfo: Codable, Hashable, Sendable {
     public var addresses: [MacAddress]
 
     public init(v: Int = 1, macID: String, name: String, issuedAt: Double, remoteAccess: Bool, remotePort: Int,
-                internet: Bool, addresses: [MacAddress]) {
+                internet: Bool, addresses: [MacAddress], os: String? = nil) {
+        self.os = os
         self.v = v; self.macID = macID; self.name = name; self.issuedAt = issuedAt
         self.remoteAccess = remoteAccess; self.remotePort = remotePort; self.internet = internet
         self.addresses = addresses

@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import UIKit
 
 /// The app delegate SwiftUI gives `SillApp` (`@UIApplicationDelegateAdaptor`): it implements nothing

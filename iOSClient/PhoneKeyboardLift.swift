@@ -1,3 +1,6 @@
+#if canImport(SillClientCore)
+@_spi(iOSApp) import SillClientCore
+#endif
 import CoreGraphics
 
 /// The modifier keys kept above the software keyboard on a phone held upright, whatever the keyboard's

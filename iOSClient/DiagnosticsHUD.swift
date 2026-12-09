@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import Combine
 import UIKit
 import StreamProtocol
@@ -15,58 +16,6 @@ import StreamProtocol
 ///
 /// Holds the client weakly: the client is owned by `ContentView`'s `@StateObject`, and the sink
 /// only captures `self` weakly, so nothing here keeps anything alive. Main thread.
-final class ClientStatsReporter: ObservableObject {
-    private weak var client: StreamClient?
-    private var subscription: AnyCancellable?
-
-    /// Idempotent: `onAppear` can fire more than once.
-    func attach(to client: StreamClient) {
-        guard self.client !== client else { return }
-        self.client = client
-        subscription = client.$linkStats
-            .compactMap { $0 }   // nil is "not measured yet" or a teardown, never a report
-            .sink { [weak self] stats in self?.report(stats) }
-    }
-
-    /// The wire keeps its first four fields for older hosts: medians there, -1 for a second without
-    /// a sample; the maxima ride in the optional fields that only newer hosts read.
-    private func report(_ s: StreamClient.LinkStats) {
-        guard let client, client.connected else { return }
-        let stats = ClientStats(fps: s.fps,
-                                frameAgeMs: s.frameAge?.median ?? -1,
-                                rttMs: s.rtt?.median ?? -1,
-                                device: Self.deviceName,
-                                frameAgeMaxMs: s.frameAge?.max ?? -1,
-                                rttMaxMs: s.rtt?.max ?? -1,
-                                audioBehindMs: s.soundBehindMs,
-                                audioLate: s.soundLate,
-                                // True from the light until the movie is closed, left out otherwise (#284): the Mac's
-                                // menu and log say this device records (RecordingNotice). Display only.
-                                recording: RecordingPolicy.recordingField(RecordingPolicy.reports(client.recording.phase)))
-        client.send(.clientStats, payload: Wire.encode(stats))
-    }
-
-    /// "iPad (iPad14,1)": the user-visible name is generic on iOS 16+ without an entitlement, so the
-    /// hardware identifier is what tells an iPad Mini from a simulator in the Mac's log.
-    static let deviceName: String = {
-        let name = UIDevice.current.name
-        let id = hardwareIdentifier
-        return id.isEmpty ? name : "\(name) (\(id))"
-    }()
-
-    /// "iPad14,1", or "iPad16,6 simulator": also what a pairing request gives as the model.
-    static var hardwareIdentifier: String {
-        if let simulated = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] {
-            return "\(simulated) simulator"
-        }
-        var info = utsname()
-        uname(&info)
-        return withUnsafeBytes(of: &info.machine) { raw in
-            String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self)
-        }
-    }
-}
-
 // MARK: - HUD (DEBUG only)
 
 #if DEBUG

@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import SwiftUI
 
 @main
@@ -6,6 +7,7 @@ struct SillApp: App {
     @UIApplicationDelegateAdaptor(SillAppDelegate.self) var appDelegate
 
     init() {
+        ClientUIIntegration.install()
         // What a quit left of the files waiting to go to a Mac (Sill's own copies: DeviceFiles.outbox), and of
         // files from a Mac that never came whole (SillDocuments.incoming).
         DeviceFiles.cleanOutbox()
