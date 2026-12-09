@@ -94,7 +94,11 @@ final class StreamView: NSView, NSTextInputClient {
         }
         disconnectObserver = NotificationCenter.default.addObserver(forName: Self.willDisconnect,object: client,queue: .main) { [weak self] _ in self?.stop() }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown,.keyUp,.flagsChanged]) { [weak self] event in
-            guard let self, self.captureWanted, self.window?.isKeyWindow == true, self.tap == nil else { return event }
+            guard let self, self.window?.isKeyWindow == true, self.tap == nil else { return event }
+            // AppKit never delivers keyUp while Command is held, so the host would keep repeating the key.
+            if !self.captureWanted {
+                guard event.type == .keyUp, event.modifierFlags.contains(.command), self.window?.firstResponder === self else { return event }
+            }
             self.keyboard(event); return nil
         }
     }
@@ -159,12 +163,16 @@ final class StreamView: NSView, NSTextInputClient {
         let pt = convert(event.locationInWindow, from: nil)
         (ViewerGeometry.rect(in: bounds, video: videoSize).contains(pt) ? cursor : NSCursor.arrow).set()
     }
+    private var pressed: Set<PointerAction> = []
     private func point(_ event: NSEvent,clamp: Bool = false) -> CGPoint? {
         ViewerGeometry.fraction(convert(event.locationInWindow,from: nil),rect: ViewerGeometry.rect(in: bounds,video: videoSize),clamp: clamp)
     }
     private func mouse(_ event: NSEvent,_ action: PointerAction) {
         window?.makeFirstResponder(self)
+        // Send an up only for a down this view sent, or the host sees a stray release.
+        if action == .leftUp || action == .rightUp { guard pressed.remove(action) != nil else { return } }
         guard let p = point(event,clamp: action == .leftUp || action == .rightUp || event.type == .leftMouseDragged || event.type == .rightMouseDragged) else { return }
+        if action == .leftDown { pressed.insert(.leftUp) } else if action == .rightDown { pressed.insert(.rightUp) }
         client.sendInput(.pointer(action,x: p.x,y: p.y))
     }
     override func mouseMoved(with e: NSEvent) { mouse(e,.move) }
