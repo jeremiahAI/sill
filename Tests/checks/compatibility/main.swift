@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 // H3 of docs/update-notice-plan.md (its protocol part): SillVersion and the payloads, against
 // Sources/StreamProtocol compiled into this binary:
@@ -616,6 +617,43 @@ check(Wire.decode(ReaderBefore.self, from: Wire.encode(records)).map { $0.macNam
       "a reader from before it skips recordings")
 check(Wire.decode(ReaderOf173.self, from: Wire.encode(records)).map { $0.desktopDisplays == 2 && $0.desktopDisplay == 1 } == true,
       "a reader of 0.6.2's list skips recordings")
+
+// QUIC generation 1: optional keys are absent for old senders and skipped by old readers.
+let qHello = Hello(appVersion: "1.0", quic: 1)
+check(Wire.decode(Hello.self, from: Wire.encode(qHello))?.quic == 1, "QUIC hello round trip")
+check(Wire.decode(Hello.self, from: Data("{}".utf8))?.quic == nil, "old hello has no QUIC")
+check(Wire.decode(OldHello.self, from: Wire.encode(qHello))?.appVersion == "1.0", "old host skips quic")
+check(json(Hello(appVersion: "1.0")) == #"{"appVersion":"1.0"}"#, "nil quic hello byte identical")
+struct BeforeQUICList: Codable { var macName: String; var windows: [WindowInfo]; var active: StreamSource }
+let qList = WindowList(macName: "Mac", windows: [], active: .none, quic: 1)
+check(Wire.decode(WindowList.self, from: Wire.encode(qList))?.quic == 1, "QUIC list round trip")
+check(decodedOld?.quic == nil, "old list has no QUIC")
+check(Wire.decode(BeforeQUICList.self, from: Wire.encode(qList))?.macName == "Mac", "old device skips quic")
+check(json(WindowList(macName: "Mac", windows: [], active: .none)) == json(BeforeQUICList(macName: "Mac", windows: [], active: .none)), "nil quic list byte identical")
+struct BeforeQUICInfo: Codable, Equatable {
+    var v: Int; var macID: String; var name: String; var issuedAt: Double
+    var remoteAccess: Bool; var remotePort: Int; var internet: Bool; var addresses: [MacAddress]
+}
+let beforeInfo = BeforeQUICInfo(v: 1, macID: "M", name: "Mac", issuedAt: 1, remoteAccess: false, remotePort: 7455, internet: false, addresses: [])
+var qInfo = MacInfo(macID: "M", name: "Mac", issuedAt: 1, remoteAccess: false, remotePort: 7455, internet: false, addresses: [])
+// Match this check’s existing sorted encoder: Wire’s JSON key order was never fixed.
+check(json(qInfo) == json(beforeInfo), "nil quicPort MacInfo byte identical")
+check(Wire.decode(MacInfo.self, from: Wire.encode(beforeInfo))?.quicPort == nil, "old MacInfo has no QUIC port")
+qInfo.quicPort = 7455
+check(Wire.decode(MacInfo.self, from: Wire.encode(qInfo))?.quicPort == 7455, "QUIC port round trip")
+check(Wire.decode(BeforeQUICInfo.self, from: Wire.encode(qInfo)) == beforeInfo, "old device skips quicPort")
+// Old verifiers authenticate the received bytes before decoding, never a re-encoded old struct.
+// CryptoKit here avoids keychain/SecIdentity requirements and exercises the unchanged envelope.
+let qKey = P256.Signing.PrivateKey()
+qInfo.macID = MacID.make(fingerprint: SPKI.fingerprint(point: qKey.publicKey.x963Representation))
+let infoBytes = Wire.encode(qInfo)
+let qSignature = try! qKey.signature(for: infoBytes)
+let envelope = SignedMacInfo(info: infoBytes.base64EncodedString(), key: qKey.publicKey.x963Representation.base64EncodedString(), sig: qSignature.derRepresentation.base64EncodedString())
+check(envelope.verified()?.info.quicPort == 7455, "new verifier authenticates QUIC field")
+let received = Data(base64Encoded: envelope.info)!
+check(qKey.publicKey.isValidSignature(qSignature, for: received) && Wire.decode(BeforeQUICInfo.self, from: received) != nil, "old verifier authenticates exact bytes and decodes old fields")
+qInfo.quicPort = 7456
+check(!qKey.publicKey.isValidSignature(qSignature, for: Wire.encode(qInfo)), "port tampering breaks signature")
 
 // For H4: what cb0ec55's StreamProtocol must read.
 let out = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : nil

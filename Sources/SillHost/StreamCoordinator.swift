@@ -742,6 +742,7 @@ package final class StreamCoordinator {
         // The identity's TXT record (its tag, and `p` on a TLS home door) must be in the first
         // registration: set before `server.start()`.
         remote?.attach(server: server, status: status, macName: macName, requirePairing: config.requirePairing)
+        remote?.onQUICChanged = { [weak self] in self?.broadcastList() }
         stage.onLost = { [weak self] in Task { @MainActor in await self?.stageLost() } }
         // macOS removed Sill's Desktop display on its own (a sleep, display arbitration), in either role: counted gone, and a
         // Desktop that showed it starts again on what is left (SillDisplays already forgot it).
@@ -1421,7 +1422,8 @@ package final class StreamCoordinator {
         // The doors', not the pipeline's: RemoteAccess starts, stops or moves the remote door, and
         // Require pairing changes who the home door admits (and its TXT record).
         if old.remoteAccess != next.remoteAccess || old.remotePort != next.remotePort || old.internetAccess != next.internetAccess
-            || old.requirePairing != next.requirePairing {
+            || old.requirePairing != next.requirePairing || old.quic != next.quic || old.quicPort != next.quicPort
+            || (next.quic && old.directWireless != next.directWireless) {
             remote?.apply(next)
         }
         if old.virtualDisplay && !next.virtualDisplay {

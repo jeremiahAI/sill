@@ -53,12 +53,16 @@ public struct MacInfo: Codable, Hashable, Sendable {
     public var internet: Bool
     /// In dial order; empty while Remote Access is off and no pairing window is open.
     public var addresses: [MacAddress]
+    /// The QUIC door’s UDP port; nil when it is off. Covered by SignedMacInfo’s exact-byte signature.
+    public var quicPort: Int?
 
     public init(v: Int = 1, macID: String, name: String, issuedAt: Double, remoteAccess: Bool, remotePort: Int,
-                internet: Bool, addresses: [MacAddress]) {
+                internet: Bool, addresses: [MacAddress],
+                quicPort: Int? = nil) {
         self.v = v; self.macID = macID; self.name = name; self.issuedAt = issuedAt
         self.remoteAccess = remoteAccess; self.remotePort = remotePort; self.internet = internet
         self.addresses = addresses
+        self.quicPort = quicPort
     }
 }
 

@@ -34,6 +34,10 @@ package struct HostConfig: Equatable, Sendable {
     /// pipeline's: a change replaces the listener (StreamServer.setPeerToPeer) and never restarts
     /// the stream.
     package var directWireless: Bool
+    /// Offer the generation-1 reliable QUIC UDP door (beta, off by default).
+    package var quic: Bool = false
+    /// CLI-only home UDP port override; nil or zero chooses an ephemeral home port.
+    package var quicPort: Int? = nil
     /// Remote access: the remote door runs (TLS 1.3, paired devices only; RemoteAccess). The Mac's
     /// alone: absent from StreamSettings, HostSettingsChange, DeviceSettings.accepted, `applying`
     /// and `restartNeeded`, so no device can widen who reaches the Mac.
@@ -260,7 +264,7 @@ package struct HostConfig: Equatable, Sendable {
                  darkenWait: DarkenWait, darkenHidesPointer: Bool, virtualDesktopApps: Bool,
                  shareFiles: Bool, filesFolder: String?,
                  darkenCoversDrops: Bool, darkenVoiceOverLocks: Bool, lockNotAfterUnlockHere: Bool,
-                 virtualDesktopWait: VirtualDesktopWait, darkenSilencesSpeakers: Bool = false, lockWait: LockWait = .long) {
+                 virtualDesktopWait: VirtualDesktopWait, darkenSilencesSpeakers: Bool = false, lockWait: LockWait = .long, quic: Bool = false) {
         self.maxFPS = maxFPS
         self.captureScale = captureScale
         self.bitrate = bitrate
@@ -296,6 +300,7 @@ package struct HostConfig: Equatable, Sendable {
         self.lockNotAfterUnlockHere = lockNotAfterUnlockHere
         self.darkenSilencesSpeakers = darkenSilencesSpeakers
         self.virtualDesktopWait = virtualDesktopWait
+        self.quic = quic
         self.lockWait = lockWait
     }
 
@@ -415,6 +420,7 @@ package struct HostConfig: Equatable, Sendable {
         if awayCaptureScale != new.awayCaptureScale { parts.append("away \(scaleName(awayCaptureScale)) → \(scaleName(new.awayCaptureScale))") }
         if prioritizeSpeed != new.prioritizeSpeed { parts.append("speed \(onOff(prioritizeSpeed)) → \(onOff(new.prioritizeSpeed))") }
         if virtualDisplay != new.virtualDisplay { parts.append("virtual display \(onOff(virtualDisplay)) → \(onOff(new.virtualDisplay))") }
+        if quic != new.quic { parts.append("QUIC \(onOff(quic)) → \(onOff(new.quic))") }
         if directWireless != new.directWireless { parts.append("direct wireless \(onOff(directWireless)) → \(onOff(new.directWireless))") }
         if remoteAccess != new.remoteAccess { parts.append("remote access \(onOff(remoteAccess)) → \(onOff(new.remoteAccess))") }
         if remotePort != new.remotePort { parts.append("remote port \(remotePort) → \(new.remotePort)") }

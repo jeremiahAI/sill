@@ -83,6 +83,15 @@ package final class RemoteAccess {
     private weak var server: StreamServer?
     private weak var status: HostStatus?
     private var door: RemoteServer?
+    private var homeQUICDoor: QUICServer?
+    private var remoteQUICDoor: QUICServer?
+    private var quicWanted = false
+    private var quicPortOverride: Int?
+    private var quicPeerToPeer = false
+    /// Ready offer, on the main actor like MacInfo and the window list. Nil while off/not ready.
+    private(set) var quicPort: Int?
+    private(set) var homeQUICPort: Int?
+    var onQUICChanged: (() -> Void)?
     private var macName = "Mac"
     private var testHost = false
     /// The home door speaks TLS (Sill.app, SillHost --pairing): its asks and proofs come here, its
@@ -210,6 +219,31 @@ package final class RemoteAccess {
         door.onPairAttempt = judgeHere
         self.door = door
         if let home = server.homeDoor {
+            let quic = QUICServer(server: server, door: home)
+            quic.onPort = { [weak self] port in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let offer = self.quicWanted && self.homeTLS ? port : nil
+                    guard self.homeQUICPort != offer else { return }
+                    self.homeQUICPort = offer
+                    self.onQUICChanged?()
+                }
+            }
+            homeQUICDoor = quic
+        }
+        let quic = QUICServer(server: server, door: door.door)
+        quic.onPort = { [weak self] port in
+            Task { @MainActor in
+                guard let self else { return }
+                let offer = self.quicWanted && self.remoteAccess ? port : nil
+                guard self.quicPort != offer else { return }
+                self.quicPort = offer
+                self.broadcastIfChanged()
+                self.onQUICChanged?()
+            }
+        }
+        remoteQUICDoor = quic
+        if let home = server.homeDoor {
             home.onPairAttempt = judgeHere
             home.onOlderSill = { [weak self] in Task { @MainActor in self?.olderDeviceSeen() } }
         }
@@ -235,6 +269,17 @@ package final class RemoteAccess {
         let wasOn = remoteAccess, wasInternet = internetAccess, wasRequired = requirePairing
         remoteAccess = config.remoteAccess
         remotePort = config.remotePort
+        quicWanted = config.quic
+        quicPortOverride = config.quicPort
+        quicPeerToPeer = config.directWireless
+        if !quicWanted {
+            let hadOffer = quicPort != nil || homeQUICPort != nil
+            quicPort = nil
+            homeQUICPort = nil
+            if hadOffer { onQUICChanged?() }
+        } else if !remoteAccess {
+            quicPort = nil
+        }
         internetAccess = config.remoteAccess && config.internetAccess
         requirePairing = config.requirePairing
         if wasOn, !remoteAccess {
@@ -252,7 +297,7 @@ package final class RemoteAccess {
             door?.closeSessions(Goodbye.internetOff, matching: { $0.origin == .internet },
                                 line: { name, endpoint in "Internet access off: disconnecting \(name) at \(endpoint)." })
         }
-        if homeTLS, requirePairing != wasRequired {
+        if homeTLS || quicWanted, requirePairing != wasRequired {
             server?.updateService()      // `p` in the TXT record, in place
             if requirePairing {
                 // The snapshot already refuses unpaired keys at the next handshake; these are the
@@ -268,6 +313,7 @@ package final class RemoteAccess {
         }
         announceHomeDoor()
         updateDoor()
+        updateQUICDoor() // behind publishTrust, like the TCP door
         updateWatchers()
         publish()
         broadcastIfChanged()
@@ -888,6 +934,19 @@ package final class RemoteAccess {
         door?.set(wanted: remoteAccess || remoteWindowOpen, port: remotePort)
     }
 
+    /// Home UDP is independent and ephemeral by default; remote UDP follows remote TCP.
+    /// A pairing window alone never opens the remote QUIC listener.
+    private func updateQUICDoor() {
+        let homeWanted = DoorPolicy.quicListens(.home, enabled: quicWanted, homeTLS: homeTLS, remoteAccess: remoteAccess)
+        homeQUICDoor?.set(wanted: homeWanted, port: quicPortOverride ?? 0, peerToPeer: quicPeerToPeer)
+        var port = remotePort
+        if port == 0 {
+            if case .listening(let bound) = listenerState { port = bound }
+        }
+        let remoteWanted = DoorPolicy.quicListens(.remote, enabled: quicWanted, homeTLS: homeTLS, remoteAccess: remoteAccess)
+        remoteQUICDoor?.set(wanted: remoteWanted && port != 0, port: port, endSessions: !quicWanted)
+    }
+
     /// Reachability runs with the door; the router is asked only with the internet switch on.
     private func updateWatchers() {
         let wanted = identity != nil && (remoteAccess || remoteWindowOpen)
@@ -934,6 +993,7 @@ package final class RemoteAccess {
 
     private func listenerChanged(_ state: RemoteStatus.Listener) {
         listenerState = state
+        updateQUICDoor()
         publish()
         broadcastIfChanged()
         if case .listening = state { deliverOfferIfReady(force: false) }
@@ -1004,7 +1064,8 @@ package final class RemoteAccess {
     private func currentInfo() -> MacInfo? {
         guard let identity else { return nil }
         return MacInfo(macID: identity.macID, name: macName, issuedAt: 0, remoteAccess: remoteAccess,
-                       remotePort: doorPort ?? remotePort, internet: internetAccess, addresses: reach == nil ? [] : addresses())
+                       remotePort: doorPort ?? remotePort, internet: internetAccess, addresses: reach == nil ? [] : addresses(),
+                       quicPort: quicWanted ? quicPort : nil)
     }
 
     /// Kind 18, signed, issued now: in every catalog right after kind 16.

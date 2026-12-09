@@ -142,3 +142,42 @@ device keeps working with Macs from the first public build on, or each says why
   pairing dial plain TCP and say hello in plaintext: at the TLS door they get a failed handshake
   and EOF, never kind 22 "update", and redial. Only development and TestFlight builds are that
   old, so no plaintext path or sniffer answers them.
+
+## QUIC, generation 1
+
+TCP's ALPNs, kinds, 14-byte header and `SillProtocol.current` (1) stay unchanged. Two optional,
+identity-only UDP doors offer `sill-quic/1`, with the same mutual TLS, pinning and DoorPolicy as
+TCP, without tickets, resumption or 0-RTT. Pairing stays on TCP. QUIC is off by default.
+
+The additive optional fields are `Hello.quic: Int?` (device generation), `WindowList.quic: Int?`
+(host offer, 1 on a connection whose door kind has a ready QUIC listener), and `MacInfo.quicPort: Int?`
+(the remote UDP port, matching the remote TCP port, only while Remote Access and QUIC are on).
+Bonjour `_sill._tcp` adds `q=<home UDP port>`: the separate home listener's ephemeral port by default.
+Home sessions always use Door(.home); remote sessions always use Door(.remote), including its
+relay normalization and away policy. Each listener uses its TCP door's verify block, never a union.
+Unknown source classification fails closed to internet. Remote pairing windows alone open no UDP door.
+Off removes all three offer keys
+(`q`, `quicPort`, window-list `quic`); old JSON readers skip them, and nil fields encode exactly as
+before. `SignedMacInfo` signs the original `info` JSON bytes, including `quicPort`, and an old
+verifier authenticates those same bytes before decoding, so the signature still verifies.
+
+Each stream's **opener** sends ONE channel byte before unchanged Sill messages; replies on the
+bidirectional control stream start with the Sill header, with no second channel byte. The device
+opens control (1, bidirectional, hello kind 23 first) and input (2, unidirectional). Only after its
+control hello passes DeviceGate is input read. The host lazily opens audio (3), bulk (4) and video
+(5), unidirectional. Control or group end closes every lane and the session.
+
+`QUICChannels.swift` is the pure shared routing table: host → device kinds 0 and 1 share video
+(parameter sets and frames stay ordered); kind 43 type 2 packets use audio, while type 1 format
+and unknown audio types stay on control; kinds 3, 4 and 5 use bulk; everything else uses control.
+Device → host kinds 8, 28 and 47 use input, everything else control. Input kinds are accepted on
+control too; generation 1 promises no ordering between those two streams. Unknown kinds default
+to control. No datagrams, new kind numbers, extra input sequence prefix or video preamble in this
+generation. Both sides use the lower supported generation; this host implements only 1.
+
+On a QUIC path update, a missing remote endpoint or one differing from the admitted endpoint
+closes without goodbye; the device reconnects and is judged afresh. macOS 14 peer migration endpoint
+tracking has not been proved here. Control goodbyes finish the stream and allow the peer to close,
+or wait the close deadline before cancelling the group. QUIC keep-alive preserves quiet sessions.
+Bulk is bounded separately (16 MiB / 128 pending messages, overflow closes the session) and never
+counts against video pacing. Only video completions reset QUIC's unacknowledged-frame clock.

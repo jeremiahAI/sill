@@ -158,6 +158,11 @@ private struct GeneralPane: View {
             } footer: {
                 Footnote("Lets your iPhone and iPad connect when they’re near this Mac, even without a shared Wi\u{2011}Fi network, the way AirDrop does. While it’s on, this Mac’s Wi\u{2011}Fi keeps stepping away from your network, so streaming over Wi\u{2011}Fi can stutter. Anyone nearby with Sill can find this Mac; only devices you paired can connect, unless Require pairing is off.")
             }
+            Section {
+                Toggle("Allow QUIC connections (beta)", isOn: $settings.config.quic)
+            } footer: {
+                Footnote("Lets devices that support it connect over QUIC, which recovers faster on weak Wi‑Fi and mobile data. Other devices connect over TCP as before.")
+            }
             // The clipboard both ways (HostClipboard): at once, no restart. Each device has its own
             // switch too. macOS's answer is read with the permissions (once a second while this pane
             // shows, and when Sill becomes active), never in a preview.

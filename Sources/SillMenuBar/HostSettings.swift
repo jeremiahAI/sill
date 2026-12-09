@@ -42,6 +42,7 @@ final class HostSettings {
     enum Key {
         static let maxFPS = "maxFPS", captureScale = "captureScale", bitrate = "bitrate"
         static let awayBitrate = "awayBitrate", awayCaptureScale = "awayCaptureScale"
+        static let quic = "quic"
         static let prioritizeSpeed = "prioritizeSpeed", virtualDisplay = "virtualDisplay", directWireless = "directWireless"
         static let remoteAccess = "remoteAccess", remotePort = "remotePort", internetAccess = "internetAccess"
         static let remoteAddressName = "remoteAddressName", remoteDevicesSeen = "remoteDevicesSeen"
@@ -202,6 +203,7 @@ final class HostSettings {
             Key.virtualDisplay: base.virtualDisplay,
             // Off, like the CLI: an existing install has no key, so it stops asking for AWDL.
             Key.directWireless: base.directWireless,
+            Key.quic: base.quic,
             // Off, and the internet switch too: only the Mac's own user widens exposure.
             Key.remoteAccess: base.remoteAccess,
             Key.remotePort: base.remotePort,
@@ -306,7 +308,8 @@ final class HostSettings {
                             virtualDesktopWait: HostConfig.VirtualDesktopWait(rawValue: defaults.integer(forKey: Key.virtualDesktopWait))
                                 ?? base.virtualDesktopWait,
                             darkenSilencesSpeakers: defaults.bool(forKey: Key.darkenSilencesSpeakers),
-                            lockWait: HostConfig.LockWait(rawValue: defaults.integer(forKey: Key.lockWait)) ?? base.lockWait).validated()
+                            lockWait: HostConfig.LockWait(rawValue: defaults.integer(forKey: Key.lockWait)) ?? base.lockWait,
+                            quic: defaults.bool(forKey: Key.quic)).validated()
         darkenOnlyAway = defaults.bool(forKey: Key.darkenOnlyAway)
         remoteAddressName = defaults.string(forKey: Key.remoteAddressName) ?? ""
         updateCheck = defaults.bool(forKey: Key.updateCheck)
@@ -331,6 +334,7 @@ final class HostSettings {
         if config.awayCaptureScale != old.awayCaptureScale { defaults.set(Double(config.awayCaptureScale), forKey: Key.awayCaptureScale) }
         if config.prioritizeSpeed != old.prioritizeSpeed { defaults.set(config.prioritizeSpeed, forKey: Key.prioritizeSpeed) }
         if config.virtualDisplay != old.virtualDisplay { defaults.set(config.virtualDisplay, forKey: Key.virtualDisplay) }
+        if config.quic != old.quic { defaults.set(config.quic, forKey: Key.quic) }
         if config.directWireless != old.directWireless { defaults.set(config.directWireless, forKey: Key.directWireless) }
         if config.remoteAccess != old.remoteAccess { defaults.set(config.remoteAccess, forKey: Key.remoteAccess) }
         if config.remotePort != old.remotePort { defaults.set(config.remotePort, forKey: Key.remotePort) }

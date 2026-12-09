@@ -1850,3 +1850,14 @@ Below, "this file" means CLAUDE.md, and "Build and run below" means docs/BUILD-A
   recovery decision matrix (their README files describe the checks). `Scripts/pacing/ltr.sh` — encoder-free TCP
   recovery comparison with fake tokens and refresh frames, plus the normal-mode control; `ltr-check.py` checks its
   counters (normal still asks for keyframes, low-latency recovers with deltas and fewer withheld frames); requires loopback sockets.
+
+- `Sources/StreamProtocol/QUICChannels.swift` — generation 1's pure channel-byte/routing contract,
+  shared by host and devices; checked exhaustively by `Tests/checks/quic-channels/` (automatically
+  included by list.sh/run-all.sh). Compatibility checks cover the three optional QUIC fields and
+  exact-byte MacInfo signature verification by old readers; door-policy checks QUIC/TCP parity.
+- `Sources/SillHost/QUICServer.swift` — two optional macOS 14 NWListener UDP doors, each fixed to its TCP
+  Door policy, with cancelled-before-rebind and retry. Home publishes Bonjour `q`; remote publishes
+  signed MacInfo.quicPort only while Remote Access is on. `QUICSession.swift` owns each NWConnectionGroup, incoming
+  control/input and lazy outgoing reliable streams; `ClientTransport.swift` gives StreamServer one
+  stable transport identity and send/cancel path while its control connection stays the coordinator's
+  session handle. All three are owned by StreamServer's network queue. No datagram flow in step 1.

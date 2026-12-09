@@ -36,6 +36,11 @@ enum DoorPolicy {
         var remotePairingOpen = false
     }
 
+    /// QUIC has two fixed doors, mirroring TCP. Pairing windows never open remote UDP.
+    static func quicListens(_ door: Door, enabled: Bool, homeTLS: Bool, remoteAccess: Bool) -> Bool {
+        enabled && (door == .home ? homeTLS : remoteAccess)
+    }
+
     // MARK: Before the connection starts
 
     /// Before a connection starts, so a refused one gets no byte: the home door takes loopback,
@@ -68,6 +73,7 @@ enum DoorPolicy {
     /// window it takes proofs for is open; anything else never.
     static func trusts(_ door: Door, alpn: String?, _ t: Trust) -> Bool {
         guard t.hasKey else { return false }
+        let alpn = alpn == RemoteTLS.quicALPN ? RemoteTLS.sessionALPN : alpn
         switch alpn {
         case RemoteTLS.sessionALPN?:
             return door == .home ? t.paired || !t.requirePairing : t.paired
@@ -99,6 +105,7 @@ enum DoorPolicy {
     /// `sill-pair/1` is read only while a window the remote door takes proofs for is open.
     static func atReady(_ door: Door, alpn: String?, _ t: Trust, remoteSessions: Int) -> AtReady {
         guard t.hasKey else { return .refuse("unpaired") }
+        let alpn = alpn == RemoteTLS.quicALPN ? RemoteTLS.sessionALPN : alpn
         switch (door, alpn) {
         case (.home, RemoteTLS.sessionALPN?):
             return trusts(.home, alpn: alpn, t) ? .session : .refuse("unpaired")

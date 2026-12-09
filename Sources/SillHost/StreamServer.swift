@@ -57,8 +57,11 @@ import StreamProtocol
 /// home rule of `broadcast` and the home eviction, as on the plain door.
 final class StreamServer {
     private final class Client {
-        let connection: NWConnection
+        let transport: ClientTransport
+        var connection: NWConnection { transport.connection }
         var inflight = 0          // every message still unacknowledged (backpressure for delta drops)
+        var bulkBytes = 0
+        var bulkMessages = 0
         var inflightFrames = 0    // video frames only
         var oldestUnackedFrameAt: TimeInterval?   // last time a frame was drained, or queued from 0 (dead-peer detection)
         /// When each frame it has not taken was handed to its connection (Backlog.FrameTimes, by the clock of system
@@ -193,7 +196,7 @@ final class StreamServer {
         /// One part of a file of the Mac's on its way to it (kind 34, from FileHub): it waits here, never more
         /// than one, until the connection holds little and the picture needs nothing (`pumpFileSlot`).
         var fileSlot: Data?
-        init(_ c: NWConnection) { connection = c }
+        init(_ c: NWConnection, quic: QUICSession? = nil) { transport = ClientTransport(c, quic: quic) }
     }
 
     /// How much of one device's files may wait for FileHub before its receive loop waits too: four times
@@ -434,7 +437,7 @@ final class StreamServer {
             if client.encrypted, now - client.lastSentAt < Self.tickInterval { continue }
             // The USB cable has no radio to keep awake.
             if client.encrypted, client.onCable { continue }
-            client.connection.send(content: data, completion: .contentProcessed { _ in })   // not counted as inflight
+            client.transport.send(content: data, completion: .contentProcessed { _ in })   // not counted as inflight
         }
         Stats.shared.bump("net.tick")
     }
@@ -478,7 +481,7 @@ final class StreamServer {
             guard report != client.lastPointer else { continue }
             client.lastPointer = report
             let data = StreamMessage(kind: .macPointer, timestamp: now, isKeyframe: false, payload: Wire.encode(report)).serialized()
-            client.connection.send(content: data, completion: .contentProcessed { _ in })   // not counted as inflight
+            client.transport.send(content: data, completion: .contentProcessed { _ in })   // not counted as inflight
             client.lastSentAt = now
             Stats.shared.bump("ptr.sent")
             sent.insert(id)
@@ -562,11 +565,17 @@ final class StreamServer {
     /// time, RecognitionTag); nil registers none, as before. Set before `start()`; called on the
     /// network queue.
     var txtRecord: (() -> NWTXTRecord?)?
+    /// Ready UDP port, owned by the network queue; no offer until the listener is ready.
+    var quicPort: Int?
+    var remoteQUICPort: Int?
     /// The service to attach: built anew at init, in `start()` and after a Direct Wireless
     /// replacement, so every registration carries a fresh tag. On `queue` (or before `start()`).
     private func makeService() -> NWListener.Service? {
         guard let s = serviceNameAndType else { return nil }
-        if let txt = txtRecord?() { return NWListener.Service(name: s.name, type: s.type, domain: nil, txtRecord: txt) }
+        if var txt = txtRecord?() {
+            if let quicPort { txt["q"] = String(quicPort) }
+            return NWListener.Service(name: s.name, type: s.type, domain: nil, txtRecord: txt)
+        }
         return NWListener.Service(name: s.name, type: s.type)
     }
     /// A test registration is announced once in the log and never reaches `onServiceRegistered`.
@@ -741,6 +750,30 @@ final class StreamServer {
             guard let routed = InterfaceSnapshot.routeSource(to: source) else { return nil }
             local = IPBytes.text(routed)
         }
+        return arrival(remote: remote, scope: scope, local: local, remoteDoor: remoteDoor)
+    }
+
+    /// QUIC can migrate while TCP cannot. Classify the current path's peer, rather than the
+    /// connection's original endpoint. A session whose origin changes is closed and must dial
+    /// through the appropriate Door again, so a home admission cannot travel away.
+    func quicArrival(of c: NWConnection, remoteDoor: Bool) -> (origin: OriginPolicy.Origin, interface: String?) {
+        let endpoint = c.currentPath?.remoteEndpoint ?? c.endpoint
+        guard case .hostPort(let host, _) = endpoint else { return (.internet, nil) }
+        let (remote, scope) = Self.addressText(host)
+        guard let local = Self.pathLocal(c) else { return arrival(of: endpoint, remoteDoor: remoteDoor) }
+        return arrival(remote: remote, scope: scope ?? OriginPolicy.scope(ofEndpoint: "\(endpoint)"),
+                       local: local, remoteDoor: remoteDoor)
+    }
+
+    /// QUIC's accepted group has an endpoint before it has a stream/path. Use the same route
+    /// lookup as TCP's pre-start check, and fail closed to internet if it cannot classify it.
+    func arrival(of endpoint: NWEndpoint, remoteDoor: Bool = false) -> (origin: OriginPolicy.Origin, interface: String?) {
+        guard case .hostPort(let host, _) = endpoint else { return (.internet, nil) }
+        let (remote, endpointScope) = Self.addressText(host)
+        let scope = endpointScope ?? OriginPolicy.scope(ofEndpoint: "\(endpoint)")
+        let bytes = IPBytes.parse(remote)
+        let local = bytes.flatMap { InterfaceSnapshot.routeSource(to: $0) }.map { IPBytes.text($0) }
+        if scope == nil, !(bytes.map(IPBytes.isLoopback) ?? false), local == nil { return (.internet, nil) }
         return arrival(remote: remote, scope: scope, local: local, remoteDoor: remoteDoor)
     }
 
@@ -1197,6 +1230,7 @@ final class StreamServer {
         client.lastHeardAt = client.connectedAt
         heard(ObjectIdentifier(client.connection))
         clients[ObjectIdentifier(client.connection)] = client
+        Stats.shared.quicClients = clients.values.filter { $0.transport.quic != nil }.count
         onClientCountChanged?(clients.count)
         updateTicking()
         updateSweep()
@@ -1209,38 +1243,68 @@ final class StreamServer {
     /// client connected" line), then its hello, when the gate read one (`took`). A remote session has
     /// no link (its card names the route, "through Tailscale"); a home one's link is read at
     /// registration and then follows the path, as the plain door's does. On `queue`.
-    func serve(_ connection: NWConnection, route: ClientRoute, hello: Hello?, admitted: () -> Void = {}) {
-        let client = Client(connection)
+    func serve(_ connection: NWConnection, route: ClientRoute, hello: Hello?, quic: QUICSession? = nil, admitted: () -> Void = {}) {
+        let client = Client(connection, quic: quic)
         client.route = route
+        client.transport.windowListOffer = { [weak self] in
+            guard let self else { return false }
+            return route.isRemote ? self.remoteQUICPort != nil : self.quicPort != nil
+        }
         // As its route says: every session a Door admits is TLS (a remote one, or a home one with its
         // peer's key); a home route without a peer is a plain connection and keeps the plain door's
         // tick rule (the pacing harness's home client, Scripts/pacing).
         client.encrypted = route.encrypted
         client.onCable = route.cableDevice != nil
         let id = ObjectIdentifier(connection)
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self else { return }
+        connection.stateUpdateHandler = { [weak self, weak connection, weak quic] state in
             switch state {
             case .failed:
-                connection.cancel()
-                self.unregister(id)
+                if let quic { quic.cancel() } else { connection?.cancel() }
+                self?.unregister(id)
             case .cancelled:
-                self.unregister(id)
+                // Also closes a QUIC session held by register's update goodbye, which never
+                // entered clients and therefore may no longer have a Client object.
+                quic?.cancel()
+                self?.unregister(id)
             default: break
             }
         }
         if !route.isRemote {
             client.link = link(connection, path: connection.currentPath)
-            connection.pathUpdateHandler = { [weak self] path in
-                guard let self, self.clients[id] === client else { return }
-                let link = self.link(connection, path: path)
-                guard link != client.link else { return }
-                client.link = link
-                self.onClientRouteChanged?(connection, link)
+            if quic == nil {
+                connection.pathUpdateHandler = { [weak self] path in
+                    guard let self, self.clients[id] === client else { return }
+                    let link = self.link(connection, path: path)
+                    guard link != client.link else { return }
+                    client.link = link
+                    self.onClientRouteChanged?(connection, link)
+                }
+            }
+        }
+        if let quic {
+            let previousEnd = quic.onEnd
+            quic.onEnd = { [weak self] in
+                previousEnd?()
+                self?.unregister(id)
+            }
+            if !route.isRemote {
+                connection.pathUpdateHandler = { [weak self, weak client, weak connection, weak quic] path in
+                    guard let quic else { return }
+                    quic.checkPath(path)
+                    guard !quic.ended, let self, let client, let connection, self.clients[id] === client else { return }
+                    let link = self.link(connection, path: path)
+                    guard link != client.link else { return }
+                    client.link = link
+                    self.onClientRouteChanged?(connection, link)
+                }
             }
         }
         guard register(client) else { return }
         receiveLoop(client)
+        quic?.admit { [weak self, weak client] stream in
+            guard let self, let client else { return }
+            self.receiveLoop(client, stream: stream)
+        }
         onClientConnected?(connection, route, client.link)
         admitted()
         if let hello { took(hello, from: client) }
@@ -1277,7 +1341,13 @@ final class StreamServer {
     /// whose connection the stream and the catalog share. A connection that was never registered
     /// closes with `closeWithGoodbye`. On `queue`.
     func goodbye(_ goodbye: Goodbye, to connection: NWConnection, within: TimeInterval = 0.25) {
-        Self.sayGoodbye(payload: Wire.encode(goodbye), on: connection, queue: queue, within: within)
+        if let client = clients[ObjectIdentifier(connection)], let quic = client.transport.quic {
+            let data = StreamMessage(kind: .goodbye, timestamp: Date().timeIntervalSince1970, isKeyframe: false,
+                                     payload: Wire.encode(goodbye)).serialized()
+            quic.goodbye(data, within: within)
+        } else {
+            Self.sayGoodbye(payload: Wire.encode(goodbye), on: connection, queue: queue, within: within)
+        }
     }
 
     /// A kind 22 with this payload, then the close. On `queue`.
@@ -1299,7 +1369,12 @@ final class StreamServer {
                                      payload: Wire.encode(goodbye)).serialized()
             for client in clients.values where client.connection.state == .ready {
                 group.enter()
-                client.connection.send(content: data, completion: .contentProcessed { _ in group.leave() })
+                if let quic = client.transport.quic {
+                    quic.goodbye(data, within: within)
+                    queue.asyncAfter(deadline: .now() + within) { group.leave() }
+                } else {
+                    client.transport.send(content: data, completion: .contentProcessed { _ in group.leave() })
+                }
             }
             group.leave()
         }
@@ -1327,13 +1402,13 @@ final class StreamServer {
     /// of now (`.ready`, or a TLS door's admission): a hello the floor admits calls `admit` with it;
     /// a lower version, a hello that does not decode, any other kind first, the end of the
     /// connection or nothing in time is refused (`refuse`), and `admit` is never called. On `queue`.
-    func gate(_ c: NWConnection, admit: @escaping (Hello?) -> Void) {
-        guard deviceFloor != .zero else { admit(nil); return }
+    func gate(_ c: NWConnection, requiresHello: Bool = false, admit: @escaping (Hello?) -> Void) {
+        guard requiresHello || deviceFloor != .zero else { admit(nil); return }
         var decided = false          // on `queue`, like every closure here
         let refuse = { [weak self] (hello: Hello?) in
             guard let self, !decided else { return }
             decided = true
-            self.refuse(c, hello: hello)
+            if requiresHello, self.deviceFloor == .zero { c.cancel() } else { self.refuse(c, hello: hello) }
         }
         let deadline = DispatchWorkItem { refuse(nil) }
         queue.asyncAfter(deadline: .now() + DeviceGate.firstMessageDeadline, execute: deadline)
@@ -1524,7 +1599,7 @@ final class StreamServer {
                ClipboardPolicy.imageStalls(busyFor: now - since, bytes: client.imageBytesInFlight + (client.pendingImage?.count ?? 0)) {
                 client.evicted = true
                 print("Client not taking a clipboard image for \(Int(now - since)) s, dropping: \(client.connection.endpoint)")
-                client.connection.cancel()
+                client.transport.cancel()
                 continue
             }
             if client.route.isRemote {
@@ -1532,7 +1607,7 @@ final class StreamServer {
                     client.evicted = true
                     print("Client silent for \(Int(silent)) s, dropping: \(client.connection.endpoint)")
                     client.endedByMac = .silent
-                    client.connection.cancel()   // its state handler forgets it
+                    client.transport.cancel()   // its state handler forgets it
                     continue
                 }
             }
@@ -1544,7 +1619,7 @@ final class StreamServer {
                     if ClipboardPolicy.dropsSilentWhileImage(silentFor: silent, connectedFor: now - client.connectedAt) {
                         client.evicted = true
                         print("Client silent for \(Int(silent)) s while a clipboard image was on its way, dropping: \(client.connection.endpoint)")
-                        client.connection.cancel()
+                        client.transport.cancel()
                     }
                     continue
                 }
@@ -1639,12 +1714,14 @@ final class StreamServer {
     /// connection that was never registered (refused, or failed before it was ready) leaves no line.
     private func unregister(_ id: ObjectIdentifier) {
         guard let client = clients.removeValue(forKey: id) else { return }
+        client.transport.quic?.cancel()
         heardLock.lock(); heardAt[id] = nil; inputAt[id] = nil; heardLock.unlock()
         pointerWatch?.clientLeft(id)
         print("Client left: \(client.connection.endpoint)")
         let now = Date().timeIntervalSince1970
         onClientDisconnected?(client.connection, DarkenPolicy.Departure(byMac: client.endedByMac, heardAgo: now - client.lastHeardAt,
                                                                        stuckFor: client.pendingBytes > 0 || client.sendFailed ? now - client.lastProgressAt : 0))
+        Stats.shared.quicClients = clients.values.filter { $0.transport.quic != nil }.count
         onClientCountChanged?(clients.count)
         updateTicking()
         updateSweep()
@@ -1765,13 +1842,13 @@ final class StreamServer {
         client.fileSlot = nil
         client.lastSentAt = Date().timeIntervalSince1970
         client.pendingBytes += data.count
-        client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] _ in
+        client.transport.send(content: data, completion: .contentProcessed { [weak self, weak client] _ in
             guard let client else { return }
             client.pendingBytes -= data.count
             client.takenThisSecond += data.count
             if !client.route.isRemote {
                 client.homePacing.bytesTaken(pendingBytes: client.pendingBytes)
-                if client.oldestUnackedFrameAt != nil {
+                if client.transport.quic == nil, client.oldestUnackedFrameAt != nil {
                     client.oldestUnackedFrameAt = (client.inflightFrames <= 0 && client.pendingBytes <= 0)
                         ? nil : Date().timeIntervalSince1970
                 }
@@ -1814,14 +1891,22 @@ final class StreamServer {
     }
 
     /// Client → host messages share the same framing. Small and rare, so read them one at a time.
-    private func receiveLoop(_ client: Client) {
+    private func receiveLoop(_ client: Client, stream: NWConnection? = nil) {
         let c = client.connection
-        c.receive(minimumIncompleteLength: StreamMessage.headerLength, maximumLength: StreamMessage.headerLength) { [weak self] data, _, isComplete, error in
+        let reader = stream ?? c
+        reader.receive(minimumIncompleteLength: StreamMessage.headerLength, maximumLength: StreamMessage.headerLength) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             guard let data, let header = StreamMessage.parseHeader(data) else {
                 // EOF or a read error: the client closed (or was killed). Nothing else would notice
                 // while no frames are being sent, so cancel here; the state handler prints and forgets it.
-                if isComplete || error != nil { c.cancel() }
+                if isComplete || error != nil {
+                    if stream == nil { client.transport.cancel() } else { reader.cancel() }
+                }
+                return
+            }
+            // Reject an input lane's disallowed kind before requesting a single payload byte.
+            if stream != nil, QUICChannel.route(kind: header.kind.rawValue, direction: .deviceToHost) != .input {
+                client.transport.cancel()
                 return
             }
             client.lastHeardAt = Date().timeIntervalSince1970
@@ -1833,7 +1918,7 @@ final class StreamServer {
             if header.payloadLength > cap {
                 print("Closing \(c.endpoint): it announced a \(header.payloadLength)-byte message (the limit is \(cap >> 20) MB).")
                 client.endedByMac = .cutOff
-                c.cancel()
+                client.transport.cancel()
                 return
             }
             let deliver = { (payload: Data) in
@@ -1855,7 +1940,7 @@ final class StreamServer {
                     } else if header.kind == .input || header.kind == .gesture || header.kind == .pen {
                         Stats.shared.bump("in.revoked")
                     }
-                    self.receiveLoop(client)
+                    self.receiveLoop(client, stream: stream)
                     return
                 }
                 // An Apple Pencil's message (kind 45) is input as kind 8 is: the ticks, the count
@@ -1940,10 +2025,10 @@ final class StreamServer {
                 } else {
                     self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived)
                 }
-                self.receiveLoop(client)
+                self.receiveLoop(client, stream: stream)
             }
             if header.payloadLength == 0 { deliver(Data()); return }
-            self.readPayload(client, length: header.payloadLength, into: nil, deliver: deliver)
+            self.readPayload(client, stream: stream, length: header.payloadLength, into: nil, deliver: deliver)
         }
     }
 
@@ -1963,13 +2048,13 @@ final class StreamServer {
     /// its pings waited behind it, and the remote door dropped the device as silent in the middle of its
     /// Paste (#300's D3). The device reads the Mac's messages the same way (MessageReader). The end or an
     /// error in the middle of a payload closes the connection, as between messages.
-    private func readPayload(_ client: Client, length: Int, into buffer: PayloadBuffer?, deliver: @escaping (Data) -> Void) {
+    private func readPayload(_ client: Client, stream: NWConnection? = nil, length: Int, into buffer: PayloadBuffer?, deliver: @escaping (Data) -> Void) {
         let c = client.connection
         let want = min(length - (buffer?.data.count ?? 0), Self.payloadPiece)
-        c.receive(minimumIncompleteLength: want, maximumLength: want) { [weak self] data, _, isComplete, error in
+        (stream ?? c).receive(minimumIncompleteLength: want, maximumLength: want) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             guard let data, !data.isEmpty else {
-                if isComplete || error != nil { c.cancel() }
+                if isComplete || error != nil { client.transport.cancel() }
                 return
             }
             // The whole payload in one read (every message but an image): delivered as it came, no copy.
@@ -1983,9 +2068,9 @@ final class StreamServer {
                 into.data = Data()
                 deliver(payload)
             } else if isComplete || error != nil {
-                c.cancel()
+                client.transport.cancel()
             } else {
-                self.readPayload(client, length: length, into: into, deliver: deliver)
+                self.readPayload(client, stream: stream, length: length, into: into, deliver: deliver)
             }
         }
     }
@@ -2056,7 +2141,7 @@ final class StreamServer {
             }
             var homeAsked = false
             var remoteAsked: [Client] = []
-            let audience = Set(clients.keys)
+            let audience = Set(clients.values.map { $0.transport.identity })
             var sent: Set<ObjectIdentifier> = []
             defer {
                 if let token = RecoveryPolicy.acknowledgedToken(recovery?.token, audience: audience, sent: sent) {
@@ -2088,7 +2173,7 @@ final class StreamServer {
                 if message.kind == .frame, client.route.isRemote {
                     let result = paceRemote(client, message: message, data: data, recovery: recovery?.recovery ?? false)
                     if result.ask { remoteAsked.append(client) }
-                    if result.sent { sent.insert(ObjectIdentifier(client.connection)) }
+                    if result.sent { sent.insert(client.transport.identity) }
                     continue
                 }
                 if message.kind == .frame {
@@ -2133,7 +2218,7 @@ final class StreamServer {
                         if recovery?.recovery == true { Stats.shared.bump("net.refresh") }
                         client.sentThisSecond += 1
                         send(data, to: client, isFrame: true, isKeyframe: message.isKeyframe, now: now)
-                        sent.insert(ObjectIdentifier(client.connection))
+                        sent.insert(client.transport.identity)
                     }
                     continue
                 }
@@ -2199,14 +2284,14 @@ final class StreamServer {
         client.imageBytesInFlight = data.count
         client.pendingBytes += data.count
         client.lastSentAt = Date().timeIntervalSince1970
-        client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] _ in
+        client.transport.send(content: data, completion: .contentProcessed { [weak self, weak client] _ in
             guard let self, let client else { return }
             client.imageBytesInFlight = 0
             client.pendingBytes -= data.count
             client.takenThisSecond += data.count
             if !client.route.isRemote {
                 client.homePacing.bytesTaken(pendingBytes: client.pendingBytes)
-                if client.oldestUnackedFrameAt != nil {
+                if client.transport.quic == nil, client.oldestUnackedFrameAt != nil {
                     client.oldestUnackedFrameAt = (client.inflightFrames <= 0 && client.pendingBytes <= 0)
                         ? nil : Date().timeIntervalSince1970
                 }
@@ -2306,7 +2391,7 @@ final class StreamServer {
         client.lastSentAt = Date().timeIntervalSince1970
         if client.pendingBytes == 0 { client.lastProgressAt = client.lastSentAt }
         client.pendingBytes += data.count
-        client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
+        client.transport.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
             guard let client else { return }
             client.audioUnsent -= 1
             if error == nil { client.lastProgressAt = Date().timeIntervalSince1970 } else { client.sendFailed = true }
@@ -2316,7 +2401,7 @@ final class StreamServer {
             if client.fileSlot != nil { self?.pumpFileSlot(client) }
             if !remote {
                 client.homePacing.bytesTaken(pendingBytes: client.pendingBytes)
-                if client.oldestUnackedFrameAt != nil {
+                if client.transport.quic == nil, client.oldestUnackedFrameAt != nil {
                     client.oldestUnackedFrameAt = (client.inflightFrames <= 0 && client.pendingBytes <= 0)
                         ? nil : Date().timeIntervalSince1970
                 }
@@ -2464,7 +2549,7 @@ final class StreamServer {
         client.evicted = true
         print(Backlog.line(why, endpoint: "\(client.connection.endpoint)"))
         client.endedByMac = .stalled   // the darkening's drop (run 9 of PR #400): the Mac ended it, its link stuck
-        client.connection.cancel()   // its state handler removes it from `clients`
+        client.transport.cancel()   // its state handler removes it from `clients`
         return true
     }
 
@@ -2474,6 +2559,26 @@ final class StreamServer {
     private func send(_ data: Data, to client: Client, isFrame: Bool = false, isKeyframe: Bool = false,
                       now: TimeInterval = Date().timeIntervalSince1970) {
         guard !client.evicted else { return }
+        if client.transport.quic != nil,
+           QUICChannel.route(kind: data.first ?? 255, direction: .hostToDevice) == .bulk {
+            // Bulk has its own hard bound. A slow catalog must not consume video's pacing budget.
+            guard QUICSendPolicy.acceptsBulk(bytes: data.count, pendingBytes: client.bulkBytes,
+                                             pendingMessages: client.bulkMessages) else {
+                client.transport.cancel()
+                return
+            }
+            client.bulkBytes += data.count
+            client.bulkMessages += 1
+            client.lastSentAt = now
+            client.transport.send(content: data, completion: .contentProcessed { [weak client] error in
+                guard let client else { return }
+                client.bulkBytes -= data.count
+                client.bulkMessages -= 1
+                client.takenThisSecond += data.count
+                if error != nil { client.sendFailed = true }
+            })
+            return
+        }
         let remote = client.route.isRemote
         client.inflight += 1
         client.lastSentAt = now
@@ -2496,7 +2601,7 @@ final class StreamServer {
             lastFrameAt = ProcessInfo.processInfo.systemUptime
             client.frameTimes.handed(at: ProcessInfo.processInfo.systemUptime, keyframe: isKeyframe)
         }
-        client.connection.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
+        client.transport.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
             guard let client else { return }
             client.inflight -= 1
             if error == nil { client.lastProgressAt = Date().timeIntervalSince1970 } else { client.sendFailed = true }
@@ -2521,13 +2626,13 @@ final class StreamServer {
                 client.inflightFrames -= 1
                 if client.inflightFrames <= 0 {
                     client.inflightFrames = 0
-                    client.oldestUnackedFrameAt = (!remote && client.pendingBytes > 0 && client.needsKeyframe)
+                    client.oldestUnackedFrameAt = (client.transport.quic == nil && !remote && client.pendingBytes > 0 && client.needsKeyframe)
                         ? Date().timeIntervalSince1970 : nil
                 } else {
                     // Progress: a slow but live peer on a saturated link never drains to zero.
                     client.oldestUnackedFrameAt = Date().timeIntervalSince1970
                 }
-            } else if !remote, client.oldestUnackedFrameAt != nil {
+            } else if !remote, client.transport.quic == nil, client.oldestUnackedFrameAt != nil {
                 client.oldestUnackedFrameAt = (client.inflightFrames <= 0 && client.pendingBytes <= 0)
                     ? nil : Date().timeIntervalSince1970
             }

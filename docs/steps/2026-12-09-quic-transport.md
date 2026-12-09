@@ -87,3 +87,181 @@ Validation:
   after the first.
 - Not yet run: the hardware low-latency encoder against a device under induced loss (it waits for a moment
   when no device streams from Sill.app on this Mac).
+
+### Step 1: the Mac's reliable QUIC door (2026-12-09)
+
+Built (no datagrams, no new kind numbers, `SillProtocol.current` still 1):
+
+- StreamProtocol: optional `Hello.quic`, `WindowList.quic` and `MacInfo.quicPort`, each appended on its own
+  line with a nil initializer default. `RemoteTLS.quicALPN` is `sill-quic/1`; `QUICChannels.swift` is the
+  pure generation-1 routing contract. Each opener writes one channel byte, then unchanged 14-byte-header
+  messages. The reverse direction of device-opened control has no second prefix. Frames and parameter
+  sets share the ordered video stream; only sound packets, not its format, use audio. No input sequence
+  prefix or datagram/video preamble in generation 1.
+- `QUICServer.swift` uses macOS 14's NWListener/NWProtocolQUIC.Options/NWConnectionGroup, copying s1's group,
+  incoming-stream and outgoing `extract` pattern. The device opens control and input, the host lazily opens
+  audio/bulk/video. Stream sends keep `isComplete` false until the stream ends. No datagram flow is opened
+  or negotiated, and unset `initialMaxData` is never read. Incoming limits are explicitly one bidirectional
+  and one unidirectional stream. Transient group waiting and teardown EINVAL are not printed as errors.
+- `QUICSession.swift` owns every stream and cancels/unregisters the session exactly once when control or
+  group ends. Input can arrive early but is not read until control's hello passes DeviceGate. The input
+  lane accepts kinds 8/28/47; those kinds still work on control, with no cross-stream ordering guarantee.
+  Any path update with a missing or changed remote endpoint closes and must reconnect through the appropriate Door.
+- `ClientTransport.swift` is the small per-client send/cancel adapter. TCP delegates the same data and
+  completion directly to NWConnection. The control connection remains the coordinator's opaque session
+  handle (menus, files, input ownership and status). RecoveryPolicy's audience/sent sets now use the stable
+  transport object identity. Existing keyframes in flight, home/remote pacing, eviction,
+  link judge, sound, ticks and step 0 recovery use that adapter. QUIC bulk is bounded separately
+  from video pacing; only video completions reset its frame-drain clock. All new
+  transport/session/listener state and callbacks belong to StreamServer.queue, explicitly documented.
+- HostConfig.quic is off by default; Sill.app persists it like Direct Wireless and has the requested toggle
+  and footnote beside it. CLI `--quic` uses the identity from `--pairing` or `--remote` and leaves TCP's
+  configuration unchanged; alone it reports that no identity means no UDP listener. `--quic=PORT`
+  sets only the home UDP port, `=0` or a bare flag chooses an ephemeral home port.
+  Remote UDP always follows the actual remote TCP port. Home exists with the TLS home door;
+  remote exists only with Remote Access on, never for a pairing window alone. Both flags enable both.
+  Each listener prints its own home/remote line. No identity means no QUIC. Home follows Direct Wireless.
+  Home publishes only Bonjour `q`; remote only signed MacInfo.quicPort. Window-list quic=1 applies
+  only on a connection whose door kind has a ready listener;
+  off withdraws them and cancels both UDP listeners and every QUIC session. Only nonzero quic.clients is
+  printed, plus the enabled door's port line and each connection's existing-shaped line with “over QUIC”.
+- Updated both pacing/audio harness dependency lists for StreamServer's new transport neighbours, the
+  protocol mutant's moved ALPN loop target, compatibility/door-policy checks, and the layout/build/wire docs.
+  New quic-channels is discovered automatically by list.sh/run-all.sh; CLAUDE.md and iOSClient are untouched.
+
+Admission/security decisions:
+
+- Two separate UDP listeners mirror TCP: home always uses Door(.home), remote always Door(.remote),
+  including TCP's remote normalization of loopback/own-IP relays and away pacing/privacy. Unknown
+  source classification fails closed to internet. Both use their own TCP door's exact trust policy.
+  DoorPolicy treats the QUIC ALPN exactly like sill/1, never sill-pair/1.
+- The actual home/remote TCP Door objects are reused, so places, deadlines and per-source/IPv6 backoff are
+  shared across transports. The selected Door checks origin before group start, pin/switches at ready,
+  and trust/origin again after the mandatory control hello. Existing live-session revocation applies to
+  both transports. A home admission cannot migrate away and keep its home privileges.
+- RemoteTLS.configure contains the unchanged TLS security setup for both TCP and QUIC: same identity,
+  TLS 1.3, required peer certificate, no tickets/resumption, and the same leaf/SPKI verify block without
+  trust evaluation. QUIC Options supplies its ALPN once. Each listener's fixed Door supplies its verify
+  block; no union of policies. The remote group is cancelled before start if Remote Access is off.
+  At group ready, the verdict is evaluated even without a control stream.
+  s1 found pre-ready failures/clean peer closes collapse to EINVAL: unexplained pre-ready group failures
+  conservatively pay the refusal cost; explicit local handshake deadlines retain the timedOut cost.
+- No public early-data switch exists on this options API: tickets/resumption stay off as in s1, and any
+  accepted-early-data metadata refuses the peer. Network.framework exposes no real per-stream priority
+  or congestion state; generation 1 uses the separate reliable lanes and existing application pacing.
+- SignedMacInfo itself is unchanged: the signature authenticates the exact base64-decoded info bytes,
+  now including quicPort. Old verifiers authenticate those same bytes before decoding their old MacInfo,
+  whose JSON reader skips the unknown field. The compatibility check proves this and rejects port tampering.
+  Nil-field byte comparisons use the check's existing sorted encoder: Wire's JSON key ordering was never
+  fixed, and this change does not introduce sorting or change that serializer.
+
+Validation:
+
+- Release build passes with workspace-local CLANG_MODULE_CACHE_PATH/SWIFTPM_MODULECACHE_OVERRIDE,
+  `swift build -c release --disable-sandbox --cache-path .build/swiftpm-cache -debug-info-format none`.
+  The literal command was blocked by the external module cache; local caches alone reached a sandbox-
+  blocked dSYM operation. No listener or host was run.
+- quic-channels: 1,733 checks; compatibility: 307; door-policy: 1,586; recovery-policy: 581; encoder-mode:
+  all pass. repo-rules: all 13 rules pass. Protocol's full source compiles, but its live loopback run is
+  deliberately not executed. Compatibility's initial unsorted-JSON equality assertion was corrected to
+  the existing sorted-encoder convention and its rerun passes.
+- HEAD and working-tree source-only fixtures run the actual CLI flag-parsing prefix (with default args),
+  assert the same standard config, and drive Stats through idle/active/counting/idle ticks. `cmp` confirms
+  identical 147-byte stdout. They create no listener, host, capture or encoder. Their sources, binaries,
+  build logs and output are in .build/step1-stdout/{base,new}. Live startup stdout is not claimed tested.
+- The broad check run excludes asc/device-files/fence/message-reader/protocol because they open listeners
+  or nest a sandbox. Final results are below; .build/step1-pure-all.log is the log.
+
+Not run here: a live host/device or quinn session; positive/negative mutual TLS over UDP; first-byte/hello
+and input-stream arrival races; parameter-set/frame and audio/bulk interop; live pacing/LTR recovery;
+UDP =0/default-port binding, loopback isolation and Bonjour TXT withdrawal; switches/revocation and origin
+migration against real paths; UI interaction; actual macOS 14/15 or Intel runtime behavior. Those require
+an environment with listening sockets and/or devices. No git write, commit, push or hardware encode.
+
+Final gate results:
+
+- Final release build after the teardown fixes passes (39.60 s), with the same local-cache/no-dSYM flags
+  above. Protocol's complete check source also compiles successfully; its binary was not run.
+- The 97 selected checks finish: 87 initially pass, compatibility's sorted-encoder fix reruns successfully
+  (307/307), giving 88 passing checks and nine environment failures. All requested new/changed pure gates
+  pass; quic-channels 1,733, door-policy 1,586, recovery-policy 581, encoder-mode, and repo-rules 13/13.
+  Home pacing also passes all 192 cases. quic.clients' separate source-only fixture confirms the gauge is
+  present at two and absent at zero (.build/step1-quic-stats).
+- The remaining failures match the sandbox/system-service failures recorded for step 0 above:
+  audio-codec (AAC-ELD format unavailable); file-store (free-space and ordinary-download quarantine
+  metadata); file-hub (offers refused as noRoom); files (system media UTTypes); home-model/home-records
+  (P-256 key/identity creation unavailable); installed-apps (package-kind metadata); test-host
+  (Calculator's signing certificate unreadable); release-ios (process enumeration/timeout checks).
+  None of those implementation paths was changed. Full suite green is not claimed in this environment.
+  The selected run's log is .build/step1-pure-all.log; the corrected compatibility/routing rerun is
+  .build/step1-changed-checks.log. The five excluded runtime checks are asc, device-files, fence,
+  message-reader and protocol; the first nests a sandbox and the others open loopback listeners.
+- Audited the changed-source mutation targets without running their live tests; updated compatibility's
+  pencil-default needle for the appended init parameter and protocol's ALPN-loop needle for the shared
+  TLS builder. Literal targets in compatibility/protocol/door-policy/device-gate still apply. No complete
+  mutant suite was run. git diff --check is clean; repo-rules reruns after the notes are complete.
+- Final review also covers a control stream refused by register's update hold: group cancellation is
+  independent of the Client object's lifetime, and group end unregisters synchronously. Ready transitions
+  never read a second channel tag. TCP's default CLI identity/home-mode choices are unchanged; QUIC alone
+  reports no identity instead of silently converting the plain TCP door to TLS. Require pairing changes
+  revoke home QUIC sessions. Home QUIC now exists only beside a TLS home door.
+
+### Step 1 review corrections (2026-12-09)
+
+All nine review findings were confirmed in the staged implementation and fixed:
+1. Split home/remote UDP listeners and offers as above; route lookup failure classifies as internet.
+2. Remote UDP requires Remote Access; pre-start checks refuse when off; ready judgment needs no stream.
+3. Chose endpoint pinning with silent close on nil/changed path endpoint. No proof of peer migration
+   endpoint updates on macOS 14 is claimed; the device must reconnect and be judged afresh.
+4. Input lane kind rejection precedes any payload read.
+5. Weak session/client/connection captures; one path checker invocation per update, home link update only.
+6. QUIC kind 22 uses finalMessage/FIN; contentProcessed never cancels the group. Peer close or deadline
+   ends it; later sends cannot race the final message. Quit uses this close path too.
+7. Places/deadlines are released before the gate (including the control wait); floor-zero missing/invalid
+   hello closes silently. Direct Wireless pending cancellation includes QUIC, including during the gate;
+   after-gate removal logs the previously paired name.
+8. Rebind waits for cancelled. A cancellation timeout retries cancellation without guessing the socket
+   is released; failed and waiting/EADDRINUSE retry after 30 seconds.
+9. Bulk has independent bounds (64 MiB/8,192 messages since the live run below; 16 MiB/128 before) and consumes no video inflight/backlog budget.
+   Only video completions reset QUIC's frame clock; cancellation precedes synchronous send failure;
+   group and stream ready enable QUIC keep-alive.
+
+Review validation and remaining runtime limitations are recorded below after the final checks.
+
+Review validation (final source):
+- Release build passes with local module/cache paths and
+  `swift build -c release --disable-sandbox --cache-path .build/swiftpm-cache -debug-info-format none`.
+  Log: `.build/review-build-final.log`; only the environment's user-cache access warnings remain.
+- All 11 selected socket-free suites pass: door-policy 20,004 checks (including the exhaustive
+  18,432-row QUIC/TCP table); quic-channels/bulk/path 1,753; compatibility 307; recovery-policy 581;
+  encoder-mode 25; home-pacing 192; device-gate 58; origin 96; clientlink 89; policy 504;
+  repo-rules 13/13. Log: `.build/review-final-checks.log`.
+- Rebuilt source-only HEAD/current CLI parsing + Stats fixtures, without starting a host. `cmp`
+  confirms identical 147-byte default stdout in `.build/step1-stdout/{base,new}/stdout`.
+  TCP sends with no QUIC offer still delegate the original data/completion directly; TCP gate,
+  path, close and pacing branches retain their existing behavior. Live startup/wire bytes were
+  not measured. The three nil optional-field byte comparisons pass in compatibility.
+- `git diff --check` passes. No commit, index write, listening port, running host or device test.
+- Unverified: macOS 14 runtime and peer-migration callback/endpoint behavior; UDP/mTLS refusal timing;
+  live listener cancellation/rebind/retry and port selection; Bonjour/MacInfo withdrawal; goodbyes
+  reaching a device before timeout; quiet-session keep-alive, Direct Wireless races, bulk/video
+  pacing and live revocation. The selected checks exercise pure policy, not Network.framework I/O.
+
+### Step 1 live (2026-12-09): two faults only a real device showed
+
+Android (quinn behind JNI, an emulator and then a Galaxy Tab) against `SillHost --synthetic
+--remote=47456 --quic` on the software encoder, through a Docker relay carrying TCP and UDP.
+- **A peer that grants no bidirectional stream never becomes ready here.** The Android client set
+  `max_concurrent_bidi_streams(0)` (the host opens none). Network.framework's accepted
+  `NWConnectionGroup` then stays `waiting(ENETDOWN)` for good: `group.extract` returns nil, the group's
+  QUIC metadata is nil, so no host stream opens and the peer's certificate cannot be read; the session
+  closed at the Door's deadline about 4 s in. Proven in the spike server by toggling that one setting
+  (0: never ready; 1: ready). The client grants one; the host needed no change. A device must grant at
+  least one bidirectional stream: part of the generation 1 contract.
+- **The bulk bound ended every session with a real catalog.** 128 queued messages was under one catalog
+  (167 app icons on the test Mac, all queued at once), so the host cancelled its own session during the
+  first catalog. The bound is a backstop against a peer that stops reading, as TCP has none: 64 MiB and
+  8,192 messages (`QUICSendPolicy`, `Tests/checks/quic-channels`).
+- Then, on the emulator: QUIC ready in 20-60 ms, first frame 0.8-1.5 s (TCP the same), "over QUIC" in
+  the host's line, `quic.clients 1`, input counted over the input stream, Automatic picking QUIC, and
+  with UDP blackholed at the relay Automatic on TCP after 270 ms the first time and at once after.

@@ -26,6 +26,12 @@ package final class Stats {
     private var clients = 0
     private var windows = 0
     private var lowLatency = false
+    private var quicCount = 0
+    /// Gauge across all QUIC lanes; omitted completely while no QUIC clients exist.
+    var quicClients: Int {
+        get { lock.lock(); defer { lock.unlock() }; return quicCount }
+        set { lock.lock(); quicCount = newValue; lock.unlock() }
+    }
     /// A gauge, omitted entirely while normal so default stdout stays unchanged.
     var encoderLowLatency: Bool {
         get { lock.lock(); defer { lock.unlock() }; return lowLatency }
@@ -103,6 +109,7 @@ package final class Stats {
         lock.lock()
         var snapshot = counts
         if lowLatency { snapshot["enc.mode"] = 1 }
+        if quicCount > 0 { snapshot["quic.clients"] = quicCount }
         counts = [:]
         let clients = self.clients, windows = self.windows
         let quiet = snapshot.isEmpty && clients == 0

@@ -26,7 +26,7 @@ MUTANTS = [
     ("a name misspelt", "Gesture.swift", 'public static let swipeLeft = "swipeLeft"', 'public static let swipeLeft = "swipeleft"'),
     ("spread left out of the names", "Gesture.swift", "public static let names = [swipeUp, swipeDown, swipeLeft, swipeRight, pinch, spread]", "public static let names = [swipeUp, swipeDown, swipeLeft, swipeRight, pinch]"),
     ("kind 28 as 250", "StreamMessage.swift", "case gesture = 28", "case gesture = 250"),
-    ("pencil 1 by default", "Switcher.swift", "clipboard: Int? = nil,\n                pencil: Int? = nil) {", "clipboard: Int? = nil,\n                pencil: Int? = 1) {"),
+    ("pencil 1 by default", "Switcher.swift", "pencil: Int? = nil,", "pencil: Int? = 1,"),
     ("pencil never stored", "Switcher.swift", "self.pencil = pencil", "self.pencil = nil"),
     ("kind 45 as 251", "StreamMessage.swift", "case pen = 45", "case pen = 251"),
     ("kind 50 as 252", "StreamMessage.swift", "case cursorKind = 50", "case cursorKind = 252"),

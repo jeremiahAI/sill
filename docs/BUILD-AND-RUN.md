@@ -713,3 +713,38 @@ moved there first), and the stats count `in.pinchPhase` and `in.pinchTimeout`; `
 `"degrees"`) sends one, to a `--synthetic` host on this Mac only. From the device, `-SillInputScript '<t> pinch 1.5'`
 (the picture's pinch through the stroke rule's own path) sends the Mac's pinch under `-Sill.pinchZoomsMac 1`, with
 `-SillLive 1` against such a host only (not yet run: it needs a live simulator). Photos: `Scripts/harness-photos/pinch-duo.cases` and `pinch-ipad.cases`.
+
+### QUIC host, generation 1 (beta)
+
+`SillHost --pairing --quic` enables the home UDP listener with the TLS home door's exact policy.
+Its default port is ephemeral; `--quic=PORT` sets only this home port (`=0` is ephemeral).
+`--remote[=P] --quic` enables the remote UDP listener on the remote TCP port P (or its actual
+chosen ephemeral port with bare `--remote`). Both flags enable both listeners. Each prints its
+own `QUIC home door: UDP …` or `QUIC remote door: UDP …` line. `--quic` alone keeps the plain
+TCP setup and prints why no UDP door opens (no identity).
+
+Bonjour TXT `q` is only the home UDP port. Signed `MacInfo.quicPort` is only the remote UDP port;
+that listener exists only while Remote Access AND QUIC are on, never for a pairing window alone.
+WindowList.quic is 1 only when the connection's door kind has a ready QUIC listener.
+Sill.app's General settings has Allow QUIC connections (beta), persisted and off by default.
+Turning it off closes both UDP listeners and their sessions and withdraws all QUIC offers.
+No identity means no QUIC listener.
+
+TEST ONLY: existing `SILL_TEST_LOOPBACK=1` binds UDP to 127.0.0.1 alone too, on a test host only.
+Use `--synthetic --pairing --quic=0` with `SILL_TEST_SOFTWARE_ENCODER=1 SILL_TEST_NO_ROUTER=1
+SILL_TEST_NO_SCREEN=1` and loopback for a live test. Existing `SILL_TEST_ORIGIN=vpn|internet`
+exercises home origin refusal; `SILL_TEST_REMOTE_ORIGIN=vpn|internet|relay` with `--remote` exercises
+the remote door; `SILL_TEST_MIN_DEVICE_VERSION` exercises kind 22 on
+control. A device sends channel 1 then hello on its bidirectional control stream; channel 2 then
+ordinary input messages on its one-way input stream. It reads the host's one-way streams by their
+first channel byte. No datagram flow is opened or negotiated. Any path update with a nil remote
+endpoint or one differing from the admitted endpoint closes silently; the device reconnects and
+is judged afresh. Peer migration API behavior on macOS 14 is unverified. Listener replacement waits
+for cancelled; failures (including waiting/EADDRINUSE) retry every 30 seconds. A cancellation timeout
+retries cancellation without binding over the old socket.
+
+Pure checks: `Tests/checks/run-all.sh quic-channels compatibility door-policy recovery-policy
+encoder-mode repo-rules`. These need no listening socket. This sandbox cannot run a live host;
+release builds here need workspace-local `CLANG_MODULE_CACHE_PATH` and
+`SWIFTPM_MODULECACHE_OVERRIDE`, `--cache-path .build/swiftpm-cache --disable-sandbox`, and
+`-debug-info-format none` to avoid the sandbox-blocked dSYM step.

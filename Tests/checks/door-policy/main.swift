@@ -58,6 +58,13 @@ func allTrusts() -> [T] {
     }
     return out
 }
+// QUIC's ALPN is judged exactly like sill/1, for every switch combination and limit.
+for door in [D.Door.home, .remote] { for t in allTrusts() {
+    check("QUIC trust matches TCP \(door) \(t)", D.trusts(door, alpn: RemoteTLS.quicALPN, t) == D.trusts(door, alpn: session, t))
+    for n in [0, 7, 8, 9] {
+        check("QUIC ready matches TCP \(door) n=\(n) \(t)", D.atReady(door, alpn: RemoteTLS.quicALPN, t, remoteSessions: n) == D.atReady(door, alpn: session, t, remoteSessions: n))
+    }
+}}
 func trustOracle(_ door: D.Door, _ alpn: String?, _ t: T) -> Bool {
     guard t.hasKey else { return false }
     if alpn == "sill/1" { return door == .home ? (t.paired || !t.requirePairing) : t.paired }
@@ -84,6 +91,36 @@ check("verify, remote sill-pair/1: a window only the home door takes (a device o
 check("verify, remote sill-pair/1: a window the Mac's user opened", D.trusts(.remote, alpn: pairing, T(pairingOpen: true, remotePairingOpen: true)))
 check("verify: another ALPN, none, or a later generation never", [nil, "h2", "sill/2", "SILL/1", ""].allSatisfy { a in
     [D.Door.home, .remote].allSatisfy { !D.trusts($0, alpn: a, T(paired: true, requirePairing: false, remoteAccess: true, pairingOpen: true, remotePairingOpen: true)) } })
+
+// QUIC/TCP admission table: both fixed listener kinds, every origin, all 128 trust
+// combinations, listener switches, and below/at/above the remote session limit.
+var parityRows = 0
+for door: D.Door in [.home, .remote] {
+    for origin in origins {
+        for t in allTrusts() {
+            for enabled in [false, true] {
+                for homeTLS in [false, true] {
+                    for count in [0, D.maxRemoteSessions, D.maxRemoteSessions + 1] {
+                        parityRows += 1
+                        let listening = D.quicListens(door, enabled: enabled, homeTLS: homeTLS, remoteAccess: t.remoteAccess)
+                        let expectedListener = enabled && (door == .home ? homeTLS : t.remoteAccess)
+                        let originOK = D.admitsBeforeStart(door, origin: origin, internetAccess: t.internetAccess)
+                        let tcpTrust = D.trusts(door, alpn: session, t)
+                        let quicTrust = D.trusts(door, alpn: RemoteTLS.quicALPN, t)
+                        let tcpReady = D.atReady(door, alpn: session, t, remoteSessions: count)
+                        let quicReady = D.atReady(door, alpn: RemoteTLS.quicALPN, t, remoteSessions: count)
+                        let tcp = originOK && tcpTrust && tcpReady == .session
+                        let quic = listening && originOK && quicTrust && quicReady == .session
+                        check("QUIC/TCP row \(parityRows) door=\(door) origin=\(origin) trust=\(t) enabled=\(enabled) homeTLS=\(homeTLS) sessions=\(count)",
+                              listening == expectedListener && quicTrust == tcpTrust && quicReady == tcpReady
+                              && quic == (listening && tcp) && (!quic || tcp))
+                    }
+                }
+            }
+        }
+    }
+}
+check("exhaustive QUIC/TCP table has 18432 rows", parityRows == 18432)
 
 // MARK: At .ready
 

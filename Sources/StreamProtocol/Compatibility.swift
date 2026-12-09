@@ -123,12 +123,16 @@ public struct Hello: Codable, Sendable, Equatable {
     /// host offers it the files its person sends and answers its pick. Nil from every device before: a host
     /// sends it neither kind.
     public var files: Int?
+    /// QUIC transport generation this device speaks; absent from older devices.
+    public var quic: Int?
 
     public init(appVersion: String? = nil, build: String? = nil, protocol: Int? = nil, device: String? = nil,
-                audio: [String]? = nil, offConsoleView: Int? = nil, files: Int? = nil) {
+                audio: [String]? = nil, offConsoleView: Int? = nil, files: Int? = nil,
+                quic: Int? = nil) {
         self.appVersion = appVersion; self.build = build; self.protocol = `protocol`; self.device = device
         self.audio = audio
         self.offConsoleView = offConsoleView
         self.files = files
+        self.quic = quic
     }
 }

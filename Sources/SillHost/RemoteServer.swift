@@ -24,7 +24,8 @@ final class RemoteServer {
     private let queue: DispatchQueue
     private unowned let server: StreamServer
     private let trust: TrustBox
-    private let door: Door
+    /// Shared with the UDP door: places and per-source backoff span TCP and QUIC.
+    let door: Door
 
     /// The listener's port and state are called back on the network queue.
     var onListener: ((RemoteStatus.Listener) -> Void)?

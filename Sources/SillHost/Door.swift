@@ -174,6 +174,181 @@ final class Door {
         }
     }
 
+    /// Each UDP listener uses exactly its TCP door's key policy; never a union of doors.
+    func quicOptions() -> NWProtocolQUIC.Options {
+        let options = NWProtocolQUIC.Options(alpn: [RemoteTLS.quicALPN])
+        options.initialMaxStreamsBidirectional = 1
+        options.initialMaxStreamsUnidirectional = 1
+        options.idleTimeout = 15_000
+        RemoteTLS.configure(options.securityProtocolOptions, identity: identity.remote.tls, role: .server,
+                            alpns: [], queue: queue) { [weak self] fp, alpn in
+            guard let self, alpn == RemoteTLS.quicALPN else { return false }
+            return DoorPolicy.trusts(self.kind, alpn: alpn, self.trustFor(fp, self.trust.snapshot))
+        }
+        return options
+    }
+
+    /// Held through the hello gate too, so Direct Wireless off reaches pending UDP sessions.
+    private struct PendingQUIC {
+        let session: QUICSession
+        let origin: OriginPolicy.Origin
+        let drop: () -> Void
+    }
+    private var pendingQUIC: [ObjectIdentifier: PendingQUIC] = [:]
+
+    /// QUIC uses the same places/backoff as TCP at the selected door. Its first control stream
+    /// remains the coordinator's session handle; the group owns its lifetime and all five lanes.
+    func acceptQUIC(_ session: QUICSession, endpoint: NWEndpoint, peerToPeer: Bool) {
+        guard let server, kind != .remote || trust.snapshot.remoteAccess else { session.cancel(); return }
+        let id = ObjectIdentifier(session)
+        let now = Self.clock()
+        let source = Self.source(of: endpoint)
+        let from = source.map { DoorPolicy.source($0.bytes, scope: $0.scope) }
+            ?? DoorPolicy.Source(address: "\(endpoint)", group: "\(endpoint)")
+        prune(now)
+        let arrival = server.arrival(of: endpoint, remoteDoor: kind == .remote)
+        guard !places.backedOff(from, now: now) else { refusals.count("limit"); session.cancel(); return }
+        if let word = DoorPolicy.refusalBeforeStart(kind, origin: arrival.origin, internetAccess: trust.snapshot.internetAccess) {
+            refusals.count(word)
+            for key in places.refusedBeforeStart(from, now: now) { backoffs.count(key) }
+            session.cancel()
+            return
+        }
+        guard case .taken = places.arrive(id, from, now: now) else { refusals.count("limit"); session.cancel(); return }
+        var deadline: DispatchWorkItem?
+        var ready = false
+        var judging = false
+        var released = false
+        var admissionTrust: TrustSnapshot?
+        var admissionArrival = arrival
+        var end = DoorPolicy.Places.End.ended
+        pendingQUIC[id] = PendingQUIC(session: session, origin: arrival.origin, drop: { [weak session] in
+            end = .dropped
+            session?.cancel()
+        })
+        let previousEnd = session.onEnd
+        session.onEnd = { [weak self, weak session] in
+            deadline?.cancel()
+            if let self {
+                self.pendingQUIC[id] = nil
+                // The group API collapses TLS alerts and peer closes to EINVAL (s1). Charge
+                // an unexplained pre-ready failure as a refusal, conservatively; explicit local
+                // deadlines retain their timedOut cost. No failed certificate gets a cheaper door.
+                let charge: DoorPolicy.Places.End = end == .ended && !ready && session?.endError != nil ? .refused : end
+                for key in self.places.leave(id, charge, now: Self.clock()) { self.backoffs.count(key) }
+            }
+            previousEnd?()
+        }
+        func arm() {
+            deadline?.cancel()
+            guard let at = places.deadline(id) else { return }
+            let item = DispatchWorkItem { [weak session] in
+                end = ready ? .refused : .timedOut
+                session?.cancel()
+            }
+            deadline = item
+            queue.asyncAfter(deadline: .now() + max(0, at - Self.clock()), execute: item)
+        }
+        let judge = { [weak self, weak session] in
+            guard let self, let session, ready, !judging, let server = self.server else { return }
+            guard let fp = RemoteTLS.peerFingerprint(session.group) else { end = .refused; session.cancel(); return }
+            let a = admissionTrust == nil
+                ? (session.control.map { server.quicArrival(of: $0, remoteDoor: self.kind == .remote) } ?? arrival)
+                : admissionArrival
+            let t = admissionTrust ?? self.trust.snapshot
+            if admissionTrust == nil {
+                guard DoorPolicy.admitsBeforeStart(self.kind, origin: a.origin, internetAccess: t.internetAccess) else {
+                    end = .refused
+                    session.cancel(); return
+                }
+                switch DoorPolicy.atReady(self.kind, alpn: RemoteTLS.quicALPN, self.trustFor(fp, t),
+                                         remoteSessions: server.remoteSessionCount) {
+                case .session:
+                    // Keep ready's name/key/origin across the control wait, exactly as TCP
+                    // keeps them across its hello gate. afterGate judges the latest snapshot.
+                    admissionTrust = t
+                    admissionArrival = a
+                case .goodbye(let reason):
+                    deadline?.cancel()
+                    self.places.leave(id, .admitted(paired: true), now: Self.clock())
+                    if reason == Goodbye.busy { self.refusals.count("limit") }
+                    // Refuse at ready even without a stream for the goodbye.
+                    guard let c = session.control else { session.cancel(); return }
+                    judging = true
+                    self.pendingQUIC[id] = nil
+                    StreamServer.closeWithGoodbye(Goodbye(reason: reason), on: c, queue: self.queue)
+                    return
+                default: end = .refused; self.refusals.count("unpaired"); session.cancel(); return
+                }
+            }
+            // As at TCP ready, the key frees its place before any hello/control wait.
+            if !released {
+                released = true
+                deadline?.cancel()
+                for key in self.places.leave(id, .admitted(paired: t.paired[fp] != nil), now: Self.clock()) {
+                    self.backoffs.count(key)
+                }
+                let wait = DispatchWorkItem { [weak session] in session?.cancel() }
+                deadline = wait
+                self.queue.asyncAfter(deadline: .now() + DeviceGate.firstMessageDeadline, execute: wait)
+            }
+            guard let c = session.control else { return }
+            judging = true
+            deadline?.cancel()
+            server.gate(c, requiresHello: true) { [weak self, weak session, c] hello in
+                guard let self, let session, let server = self.server else { c.cancel(); return }
+                self.pendingQUIC[id] = nil
+                let snapshot = self.trust.snapshot
+                guard server.quicArrival(of: c, remoteDoor: self.kind == .remote).origin == a.origin else {
+                    session.cancel(); return
+                }
+                if let reason = DoorPolicy.afterGate(self.kind, wasPaired: t.paired[fp] != nil, origin: a.origin,
+                                                     self.trustFor(fp, snapshot), remoteSessions: server.remoteSessionCount) {
+                    self.closeAfterGate(c, reason, name: t.paired[fp] ?? SafeText.label(hello?.device ?? ""))
+                    return
+                }
+                if self.kind == .home, let hello,
+                   server.droppedForDirectWireless(c, acceptedPeerToPeer: peerToPeer, hello: hello) { return }
+                let route: ClientRoute
+                if self.kind == .remote {
+                    guard let name = snapshot.paired[fp] else { session.cancel(); return }
+                    let label = OriginPolicy.label(a.origin, interface: a.interface,
+                                                  serviceName: a.interface.flatMap { snapshot.serviceNames[$0] }) ?? "by address"
+                    route = .remote(origin: a.origin, label: label, fingerprint: fp, name: name)
+                } else {
+                    let cable = self.cableDevice(of: c).flatMap { $0.serial }.map(CableLink.deviceID)
+                    route = .home(a.origin, peer: .init(fingerprint: fp, name: snapshot.paired[fp], cableDevice: cable))
+                }
+                session.onPathChanged = { [weak self, weak session, weak c] in
+                    guard let self, let session, let c, let server = self.server else { return }
+                    let current = server.quicArrival(of: c, remoteDoor: self.kind == .remote)
+                    let trust = self.trust.snapshot
+                    guard current.origin == a.origin,
+                          DoorPolicy.admitsBeforeStart(self.kind, origin: current.origin, internetAccess: trust.internetAccess),
+                          DoorPolicy.stillServes(self.kind, encrypted: true, wasPaired: t.paired[fp] != nil,
+                                                origin: current.origin, self.trustFor(fp, trust)) else { session.cancel(); return }
+                }
+                server.serve(c, route: route, hello: hello, quic: session) {
+                    if route.isRemote {
+                        print("Remote client connected: \(route.pairedName ?? "a device") \(route.label ?? "by address") (\(c.endpoint)) over QUIC")
+                    } else {
+                        print("Client connected: \(c.endpoint) over QUIC")
+                    }
+                }
+            }
+        }
+        session.onReady = { [weak self] in
+            guard !ready else { return }
+            ready = true
+            self?.places.ready(id, now: Self.clock())
+            arm()
+            judge()
+        }
+        session.onControl = { _ in judge() }
+        arm()
+        session.start()
+    }
+
     // MARK: Admission
 
     /// What DoorPolicy knows about a key, from the snapshot as it is now.
@@ -255,6 +430,9 @@ final class Door {
     /// Wireless turned off: an ask or a proof in flight over peer-to-peer Wi-Fi). Its end is no
     /// refusal: nothing is counted.
     func cancelPending(where match: (NWConnection) -> Bool) {
+        for p in Array(pendingQUIC.values) where p.origin == .direct || p.session.control.map(match) == true {
+            p.drop()
+        }
         for (id, p) in pending where match(p.connection) {
             pending[id]?.dropped = true
             p.connection.cancel()
@@ -473,7 +651,11 @@ final class Door {
     /// A connection's source: its bytes (4 or 16), the interface a link-local IPv6 address is
     /// scoped to, and the address as the log names it ("fe80::1%en0", "10.0.0.5").
     static func source(of c: NWConnection) -> (bytes: [UInt8], scope: String?, display: String)? {
-        guard case .hostPort(let host, _) = c.endpoint else { return nil }
+        source(of: c.endpoint)
+    }
+
+    static func source(of endpoint: NWEndpoint) -> (bytes: [UInt8], scope: String?, display: String)? {
+        guard case .hostPort(let host, _) = endpoint else { return nil }
         let bytes: [UInt8]
         let interface: String?
         switch host {
@@ -481,7 +663,7 @@ final class Door {
         case .ipv6(let a): bytes = [UInt8](a.rawValue); interface = a.interface?.name
         default: return nil
         }
-        let scope = bytes.count == 16 && IPBytes.isLinkLocal(bytes) ? (interface ?? OriginPolicy.scope(ofEndpoint: "\(c.endpoint)")) : nil
+        let scope = bytes.count == 16 && IPBytes.isLinkLocal(bytes) ? (interface ?? OriginPolicy.scope(ofEndpoint: "\(endpoint)")) : nil
         let text = IPBytes.text(IPBytes.unmapped(bytes))
         return (bytes, scope, text + (scope.map { "%\($0)" } ?? ""))
     }

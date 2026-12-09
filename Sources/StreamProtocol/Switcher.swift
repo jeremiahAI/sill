@@ -136,14 +136,18 @@ public struct WindowList: Codable {
     /// 2026-10-13, to which a device sends the Pencil as kind 8, the mouse. A later generation says
     /// 2 and goes only to a host that says so.
     public var pencil: Int?
+    /// QUIC generation offered by this Mac on every transport; nil when its UDP door is off.
+    public var quic: Int?
 
     public init(macName: String, windows: [WindowInfo], active: StreamSource, launchID: String? = nil,
                 hostVersion: String? = nil, protocol: Int? = nil, gestures: Int? = nil, clipboard: Int? = nil,
-                pencil: Int? = nil) {
+                pencil: Int? = nil,
+                quic: Int? = nil) {
         self.macName = macName; self.windows = windows; self.active = active; self.launchID = launchID
         self.hostVersion = hostVersion; self.protocol = `protocol`; self.gestures = gestures
         self.clipboard = clipboard
         self.pencil = pencil
+        self.quic = quic
     }
 }
 

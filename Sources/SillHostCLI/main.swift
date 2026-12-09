@@ -277,6 +277,20 @@ if let remoteFlag {
     }
 }
 
+// QUIC mirrors the enabled TLS doors: --pairing offers home UDP (ephemeral unless --quic=PORT),
+// --remote offers remote UDP on its TCP port. Both flags offer both; no QUIC for a plain door.
+let quicFlag = CommandLine.arguments.first { $0 == "--quic" || $0.hasPrefix("--quic=") }
+if let quicFlag {
+    config.quic = true
+    if quicFlag.hasPrefix("--quic=") {
+        guard let p = Int(quicFlag.dropFirst("--quic=".count)), p == 0 || (1024...65535).contains(p) else {
+            print("--quic=PORT takes 0 or a port from 1024 to 65535.")
+            exit(2)
+        }
+        config.quicPort = p
+    }
+}
+
 // `SillHost --pairing`: the home door speaks TLS 1.3 with both keys pinned and pairing required
 // (docs/home-pairing-plan.md §5), as Sill.app's does: a device pairs once, over the USB cable by
 // itself or with the code or link printed here. A throwaway identity (the one --remote uses when
@@ -351,6 +365,9 @@ func startHost() {
             let c = try StreamCoordinator(config: config, synthetic: synthetic, appKitLoop: appKitLoop, remote: remote,
                                           homePairing: pairingFlag, testHooks: true)
             coordinator = c
+            if config.quic && remote == nil {
+                print("QUIC door: off (no identity; use --pairing or --remote).")
+            }
             await c.start(preselect: preselect)
             if remote != nil, internetFlag {
                 print("Internet access on for this run: the remote door also admits paired devices from outside this Mac's networks and VPNs.")

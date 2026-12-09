@@ -26,6 +26,8 @@ public enum RemoteTLS {
     public static let sessionALPN = "sill/1"
     /// Pairing: exactly one kind 19 from the device and one kind 20 back, then close.
     public static let pairingALPN = "sill-pair/1"
+    /// Reliable QUIC channels, generation 1 (separate UDP door).
+    public static let quicALPN = "sill-quic/1"
     /// What a host offers, both doors, for good (the compatibility floor, docs/COMPATIBILITY.md): a device from
     /// the first public build offers `sill/1` for a session and `sill-pair/1` for pairing, and only
     /// inside a `sill/1` session can a host tell it anything, kind 22 "update" included. So a later
@@ -53,7 +55,14 @@ public enum RemoteTLS {
     public static func options(identity: sec_identity_t, role: Role, queue: DispatchQueue,
                                verify: @escaping (_ peerFingerprint: Data?, _ alpn: String?) -> Bool) -> NWProtocolTLS.Options {
         let options = NWProtocolTLS.Options()
-        let sp = options.securityProtocolOptions
+        configure(options.securityProtocolOptions, identity: identity, role: role, queue: queue, verify: verify)
+        return options
+    }
+
+    /// Shared security policy for TCP TLS and QUIC; QUIC supplies its own ALPN.
+    public static func configure(_ sp: sec_protocol_options_t, identity: sec_identity_t, role: Role,
+                                 alpns: [String]? = nil, queue: DispatchQueue,
+                                 verify: @escaping (Data?, String?) -> Bool) {
         sec_protocol_options_set_min_tls_protocol_version(sp, .TLSv13)
         sec_protocol_options_set_max_tls_protocol_version(sp, .TLSv13)
         sec_protocol_options_set_local_identity(sp, identity)
@@ -62,7 +71,7 @@ public enum RemoteTLS {
         switch role {
         case .server:
             sec_protocol_options_set_peer_authentication_required(sp, true)
-            for alpn in serverALPNs { sec_protocol_options_add_tls_application_protocol(sp, alpn) }
+            for alpn in alpns ?? serverALPNs { sec_protocol_options_add_tls_application_protocol(sp, alpn) }
         case .client(let alpn):
             sec_protocol_options_add_tls_application_protocol(sp, alpn)
             sec_protocol_options_set_tls_server_name(sp, serverName)
@@ -77,7 +86,6 @@ public enum RemoteTLS {
             // matches.
             complete(verify(peerLeaf(metadata).flatMap { SPKI.fingerprint(of: $0) }, negotiatedALPN(metadata)))
         }, queue)
-        return options
     }
 
     /// The same, for a side that pins by key alone (a device dialing a saved Mac, a test client).
@@ -131,6 +139,14 @@ public enum RemoteTLS {
     /// or its key is not P-256.
     public static func peerFingerprint(_ connection: NWConnection) -> Data? {
         guard let m = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata else { return nil }
+        return peerLeaf(m.securityProtocolMetadata).flatMap { SPKI.fingerprint(of: $0) }
+    }
+
+    /// Accepted QUIC groups carry the same TLS certificate metadata as TCP's TLS layer.
+    public static func peerFingerprint(_ group: NWConnectionGroup) -> Data? {
+        guard let m = group.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
+              m.negotiatedALPN == quicALPN,
+              !sec_protocol_metadata_get_early_data_accepted(m.securityProtocolMetadata) else { return nil }
         return peerLeaf(m.securityProtocolMetadata).flatMap { SPKI.fingerprint(of: $0) }
     }
 
