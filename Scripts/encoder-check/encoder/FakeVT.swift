@@ -93,6 +93,8 @@ enum FakeVT {
     /// How each call behaves, by session number (1 for the first session made), call number and the
     /// frame's content number.
     static var plan: (_ session: Int, _ call: Int, _ seq: Int, _ software: Bool) -> Behavior = { _, _, _, _ in .returnAfter(0.009) }
+    /// Encoded payload size, independent of VT bitrate properties (incompressible content).
+    static var frameBytes = 8
     /// One engine: a frame's time starts when the frame before it is done. Else each frame's time
     /// starts at its call and they overlap.
     static var serialEngine = false
@@ -115,8 +117,9 @@ enum FakeVT {
     private static var sessionCount = 0
 
     static func reset(plan p: @escaping (_ session: Int, _ call: Int, _ seq: Int, _ software: Bool) -> Behavior = { _, _, _, _ in .returnAfter(0.009) },
-                      serial: Bool = false) {
+                      serial: Bool = false, frameBytes: Int = 8) {
         lock.run {
+            self.frameBytes = max(8, frameBytes)
             plan = p; serialEngine = serial; calls = []; outputs = []; maxHeld = [:]; invalidated = [:]; createDelay = 0
             beforeHandler = nil; afterHandler = nil
         }
@@ -124,7 +127,7 @@ enum FakeVT {
     static func newSession() -> Int { lock.run { sessionCount += 1; return sessionCount } }
     /// The session and call an encoded frame (`onEncoded`'s data) came from.
     static func origin(_ data: Data) -> (session: Int, call: Int)? {
-        guard data.count == 8 else { return nil }
+        guard data.count >= 8 else { return nil }
         let v = data.withUnsafeBytes { $0.loadUnaligned(as: Int64.self) }
         return (Int(v / 1_000_000), Int(v % 1_000_000))
     }
@@ -231,12 +234,13 @@ final class VTCompressionSession {
         FakeVT.lock.run { FakeVT.invalidated[index] = (CACurrentMediaTime(), count) }
     }
 
-    /// 8 bytes: session × 1,000,000 + the call number, so the check knows which call of which session
+    /// First 8 bytes: session × 1,000,000 + the call number, so the check knows which call of which session
     /// an output belongs to (`FakeVT.origin`).
     static func sample(session: Int, call: Int, pts: CMTime, key: Bool) -> CMSampleBuffer? {
+        var size = FakeVT.lock.run { FakeVT.frameBytes }
         var block: CMBlockBuffer?
-        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: 8, blockAllocator: nil,
-                                                 customBlockSource: nil, offsetToData: 0, dataLength: 8,
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: size, blockAllocator: nil,
+                                                 customBlockSource: nil, offsetToData: 0, dataLength: size,
                                                  flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
               let block else { return nil }
         var v = Int64(session) * 1_000_000 + Int64(call)
@@ -244,7 +248,6 @@ final class VTCompressionSession {
             CMBlockBufferReplaceDataBytes(with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: 8)
         }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
-        var size = 8
         var sb: CMSampleBuffer?
         guard CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: nil, sampleCount: 1,
                                         sampleTimingEntryCount: 1, sampleTimingArray: &timing,

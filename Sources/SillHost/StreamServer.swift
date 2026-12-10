@@ -2163,7 +2163,9 @@ final class StreamServer {
             }
             let records = try client.quicInput.receive(seq: seq, message: message, source: source,
                                                       now: ProcessInfo.processInfo.systemUptime)
+            let appliedAt = ProcessInfo.processInfo.systemUptime
             for record in records {
+                InputTiming.note(record, appliedAt: appliedAt)
                 deliverMessage(record.message, client: client,
                                reading: client.quicInputReadings.removeValue(forKey: record.seq), resume: {})
             }

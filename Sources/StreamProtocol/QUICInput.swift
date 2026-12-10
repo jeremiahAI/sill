@@ -45,6 +45,9 @@ public struct QUICInputSequencer {
     public struct Record {
         public let seq: UInt32
         public let message: StreamMessage
+        /// Which carrier delivered it first and when (the `now` passed to `receive`), for timing.
+        public var firstSource: Source? = nil
+        public var firstArrival: Double? = nil
     }
     public struct Counters {
         public var dupDropped = 0, copyFirst = 0, held = 0, moveDropped = 0, misorder = 0
@@ -94,8 +97,16 @@ public struct QUICInputSequencer {
         var current: (UInt32, StreamMessage)? = (seq, message)
         while let (number, m) = current {
             if UInt64(number) != next { counters.misorder += 1 }
-            if arrivals[number]?.stream == nil { counters.copyFirst += 1 }
-            result.append(Record(seq: number, message: m))
+            let seen = arrivals[number]
+            if seen?.stream == nil { counters.copyFirst += 1 }
+            var record = Record(seq: number, message: m)
+            switch (seen?.stream, seen?.copy) {
+            case let (s?, c?): record.firstSource = s <= c ? .stream : .copy; record.firstArrival = min(s, c)
+            case let (s?, nil): record.firstSource = .stream; record.firstArrival = s
+            case let (nil, c?): record.firstSource = .copy; record.firstArrival = c
+            default: break
+            }
+            result.append(record)
             next += 1
             if let arrival = arrivals[number], arrival.stream != nil, arrival.copy != nil { arrivals[number] = nil }
             current = next <= UInt32.max ? held.removeValue(forKey: UInt32(next)).map { (UInt32(next), $0) } : nil

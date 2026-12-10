@@ -56,9 +56,11 @@ final class HEVCEncoder {
     let serial: Int
     private let fps: Int
     private let bitrate: Int
-    // Policy and VT properties belong to encodeQueue; admission settings and `rateRetired` belong to lock.
+    // Policy and VT properties belong to encodeQueue; target, budget and admission settings belong to lock.
     private var rateOutput: QUICRateOutput
     private var rateTarget: Double?
+    private var rateDebt: Double = 0
+    private var lastRateDrain: CFTimeInterval?
     private var admissionFPS: Int
     private var lastRateAdmission: CFTimeInterval?
     private var pendingRateFrame: (CVPixelBuffer, CMTime)?
@@ -242,6 +244,7 @@ final class HEVCEncoder {
         lock.lock()
         let inside = mailbox.giveUp()
         rateRetired = true
+        resetRateBudgetLocked()
         lastFrame = nil
         pendingRateFrame = nil
         rateTimerID += 1
@@ -372,11 +375,17 @@ final class HEVCEncoder {
         encodeQueue.async { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let retired = self.rateRetired
-            self.lock.unlock()
-            guard !retired else { return }
+            guard !self.rateRetired else { self.lock.unlock(); return }
+            let now = CACurrentMediaTime()
+            // Settle elapsed time at the old target before changing the drain rate.
+            self.drainRateBudgetLocked(now: now)
+            // The controller never goes below 300 kbit/s; anything not positive and finite means no budget.
+            let target = target.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
             self.rateTarget = target
-            self.applyRate(now: CACurrentMediaTime())
+            if target == nil { self.resetRateBudgetLocked() }
+            else { self.drainRateBudgetLocked(now: now) }
+            self.lock.unlock()
+            self.applyRate(now: now)
         }
     }
 
@@ -386,6 +395,7 @@ final class HEVCEncoder {
     func retireRate() {
         lock.lock()
         rateRetired = true
+        resetRateBudgetLocked()
         pendingRateFrame = nil
         rateTimerID += 1
         let timer = rateTimer; rateTimer = nil
@@ -399,10 +409,11 @@ final class HEVCEncoder {
         lock.lock()
         let retired = rateRetired
         let follows = software || mode == .lowLatency
+        let target = rateTarget
         lock.unlock()
         guard !retired else { return }
         let oldBitrate = rateOutput.bitrate, oldFPS = rateOutput.fps
-        rateOutput.update(target: rateTarget, followsBitrate: follows, now: now)
+        rateOutput.update(target: target, followsBitrate: follows, now: now)
         if follows, newSession || oldBitrate != rateOutput.bitrate {
             VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
                                  value: rateOutput.bitrate as CFNumber)
@@ -423,22 +434,15 @@ final class HEVCEncoder {
         }
         if !rateRetired, !mailbox.dead, pendingRateFrame != nil {
             let flushNow = CACurrentMediaTime()
-            let due: Bool
-            if admissionFPS >= fps {
-                due = true
-            } else if let lastRateAdmission {
-                due = flushNow - lastRateAdmission >= 1 / Double(admissionFPS) - 0.001
-            } else {
-                due = true
-            }
-            if due, let (pb, pts) = pendingRateFrame {
+            let delay = rateAdmissionDelayLocked(now: flushNow)
+            if delay == 0, let (pb, pts) = pendingRateFrame {
                 pendingRateFrame = nil
                 rateTimerID += 1
                 oldTimer = rateTimer; rateTimer = nil
                 lastRateAdmission = admissionFPS < fps ? flushNow : nil
                 flushAdmission = admitDirectLocked(pb, pts: pts, fromCapture: true, now: flushNow)
-            } else if admissionFPS < fps, let lastRateAdmission {
-                oldTimer = armRateTimerLocked(delay: max(0, lastRateAdmission + 1 / Double(admissionFPS) - flushNow))
+            } else {
+                oldTimer = armRateTimerLocked(delay: delay)
             }
         }
         lock.unlock()
@@ -446,10 +450,39 @@ final class HEVCEncoder {
         if let flushAdmission { count(flushAdmission) }
     }
 
+    /// Under `lock`: encoded bytes are debt; idle time earns at most 100 ms of credit.
+    private func drainRateBudgetLocked(now: CFTimeInterval) {
+        guard !rateRetired, let target = rateTarget else { return }
+        let bytesPerSecond = target / 8
+        let elapsed = lastRateDrain.map { max(0, now - $0) } ?? 0
+        rateDebt = max(-bytesPerSecond * 0.1, rateDebt - bytesPerSecond * elapsed)
+        lastRateDrain = now
+    }
+
+    private func resetRateBudgetLocked() {
+        rateDebt = 0
+        lastRateDrain = nil
+    }
+
+    /// Under `lock`: both gates must be open. Keep the existing fps tolerance, but never
+    /// spend positive byte debt early. The timer rechecks this when callbacks add more debt.
+    private func rateAdmissionDelayLocked(now: CFTimeInterval) -> CFTimeInterval {
+        drainRateBudgetLocked(now: now)
+        var delay: CFTimeInterval = 0
+        if !rateRetired, let target = rateTarget, rateDebt > 0 {
+            delay = rateDebt / (target / 8)
+        }
+        if admissionFPS < fps, let lastRateAdmission {
+            let remaining = lastRateAdmission + 1 / Double(admissionFPS) - now
+            if remaining > 0.001 { delay = max(delay, remaining) }
+        }
+        return delay
+    }
+
     private typealias Admission = EncoderMailbox<(CVPixelBuffer, CMTime)>.Admission
 
     /// Under `lock`: arms (or replaces) the one-shot encodeQueue timer that flushes `pendingRateFrame`
-    /// when the admission interval expires. Returns any previous timer to cancel outside `lock`.
+    /// when both the admission interval and byte debt expire. Returns any previous timer to cancel outside `lock`.
     private func armRateTimerLocked(delay: CFTimeInterval) -> DispatchSourceTimer? {
         let old = rateTimer
         rateTimerID += 1
@@ -485,19 +518,22 @@ final class HEVCEncoder {
     /// still never waits on VideoToolbox.
     private func admitLocked(_ pixelBuffer: CVPixelBuffer, pts: CMTime, fromCapture: Bool, now: CFTimeInterval) -> (Admission, DispatchSourceTimer?) {
         var timerToCancel: DispatchSourceTimer?
-        if !mailbox.dead, fromCapture, admissionFPS < fps {
+        // Recovery re-encodes wait for the budget too, and go out as the next admitted frame;
+        // `budgetPTS` keeps the debt to about one frame's worth, so the wait stays short.
+        if !mailbox.dead, (fromCapture && admissionFPS < fps) || (!rateRetired && rateTarget != nil) {
             // Retain the newest picture so still-window recovery encodes the latest view,
             // without advancing `lastFrameAt` (keyframeCheck relies on it).
             lastFrame = pixelBuffer
-            let interval = 1 / Double(admissionFPS)
-            if let lastRateAdmission, now - lastRateAdmission < interval - 0.001 {
+            let delay = rateAdmissionDelayLocked(now: now)
+            if delay > 0 {
+                if fromCapture, rateTarget != nil, rateDebt > 0 { bump("enc.budgetDrop") }
                 pendingRateFrame = (pixelBuffer, pts)
                 if rateTimer == nil {
-                    timerToCancel = armRateTimerLocked(delay: max(0, lastRateAdmission + interval - now))
+                    timerToCancel = armRateTimerLocked(delay: delay)
                 }
                 return (.dropped, timerToCancel)
             }
-            lastRateAdmission = now
+            lastRateAdmission = admissionFPS < fps ? now : nil
             pendingRateFrame = nil
             if rateTimer != nil {
                 rateTimerID += 1
@@ -539,15 +575,12 @@ final class HEVCEncoder {
             oldTimer?.cancel()
             return
         }
-        if admissionFPS < fps, let lastRateAdmission {
-            let interval = 1 / Double(admissionFPS)
-            let remaining = lastRateAdmission + interval - now
-            if remaining > 0.001 {
-                oldTimer = armRateTimerLocked(delay: remaining)
-                lock.unlock()
-                oldTimer?.cancel()
-                return
-            }
+        let delay = rateAdmissionDelayLocked(now: now)
+        if delay > 0 {
+            oldTimer = armRateTimerLocked(delay: delay)
+            lock.unlock()
+            oldTimer?.cancel()
+            return
         }
         pendingRateFrame = nil
         rateTimerID += 1
@@ -577,6 +610,25 @@ final class HEVCEncoder {
 
     /// encodeQueue: frames go into VideoToolbox one after another, in the order they were let in,
     /// one inside at a time (`EncoderMailbox`).
+    /// encodeQueue only. While the byte budget holds frames back, the gap before a frame is the
+    /// budget's doing, and VideoToolbox spends a gap's worth of bitrate on the frame after it: a
+    /// 3 s gap buys a 3 s frame, whose debt makes the next gap 3 s again. So the encoder is shown
+    /// at most one nominal frame interval between frames (`budgetSkew` is taken off every later
+    /// timestamp; nothing downstream reads the timestamps). Off while no rate target is set.
+    private var budgetSkew = CMTime.zero
+    private var lastRealPTS: CMTime?
+    private func budgetPTS(_ real: CMTime) -> CMTime {
+        lock.lock()
+        let budgeted = !rateRetired && rateTarget != nil
+        lock.unlock()
+        defer { lastRealPTS = real }
+        guard budgeted, let last = lastRealPTS, real.isValid, last.isValid else { return CMTimeSubtract(real, budgetSkew) }
+        let cap = CMTime(seconds: 1 / Double(max(fps, 1)), preferredTimescale: 1_000_000)
+        let gap = CMTimeSubtract(real, last)
+        if CMTimeCompare(gap, cap) > 0 { budgetSkew = CMTimeAdd(budgetSkew, CMTimeSubtract(gap, cap)) }
+        return CMTimeSubtract(real, budgetSkew)
+    }
+
     private func submit(_ pixelBuffer: CVPixelBuffer, pts requested: CMTime, id: Int) {
         guard var session else { return }
         lock.lock()
@@ -600,6 +652,7 @@ final class HEVCEncoder {
                 replacementDone = nil
                 makingMode = false
             }
+            resetRateBudgetLocked()
             epoch = UUID()
             acknowledgedToken = nil
             refreshRequested = false
@@ -639,7 +692,7 @@ final class HEVCEncoder {
             if refresh && !forced { options[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
         }
         let props: CFDictionary? = options.isEmpty ? nil : options as CFDictionary
-        let pts = handOver.pts
+        let pts = budgetPTS(handOver.pts)
 
         if testHoldEachFrame > 0 { Thread.sleep(forTimeInterval: testHoldEachFrame) }
         if id == TestHang.frame, !quiet, !software, TestHang.take() {
@@ -751,6 +804,10 @@ final class HEVCEncoder {
         var event: EncoderSlowState.Event?
         if let bytes, !mailbox.dead, let inside = mailbox.inside, inside.id == id, inside.handed {
             event = slowState?.returned(turnaround: now - inside.since, bytes: bytes, at: now)
+            if !rateRetired, rateTarget != nil {
+                drainRateBudgetLocked(now: now)
+                rateDebt += Double(bytes)
+            }
         }
         let outcome = mailbox.returned(id, now: now)
         // Queued before the lock is released, like every frame let in (`admitLocked`).

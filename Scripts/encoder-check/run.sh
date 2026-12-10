@@ -8,7 +8,8 @@
 #   encoder   the real HEVCEncoder.swift (with EncoderMailbox.swift, EncoderSlowState.swift and
 #             EncoderProbe.swift) against a stand-in VideoToolbox (encoder/FakeVT.swift), in real
 #             time: with a new session for the slow state on (all of it), then off (E7 alone)
-#   encoder-rate  Live bitrate, frame admission and restoration against stand-in VT (E9).
+#   encoder-rate  Live bitrate, frame admission, restoration and byte budgets against stand-in VT
+#                 (E9–E10).
 #   slowstate EncoderSlowState (the real file): when a stream's session is replaced for the slow
 #             state, by hand at its edges and in streams in virtual time
 #             (Tests/checks/encoder-slowstate, which CI runs)
@@ -64,12 +65,14 @@ encoder|encoder-rate)
   if nm -u $OUT/encoder-check | grep -q '_VT'; then echo "REFUSED: encoder-check imports a VideoToolbox symbol"; failed=1; continue; fi
   if [[ $step == encoder-rate ]]; then
     $OUT/encoder-check E9 || failed=1
+    $OUT/encoder-check E10 || failed=1
     continue
   fi
   SILL_TEST_ENCODER_RECYCLE=1 $OUT/encoder-check || failed=1
   SILL_TEST_ENCODER_RECYCLE=0 $OUT/encoder-check E7 || failed=1
   $OUT/encoder-check E8 || failed=1
   $OUT/encoder-check E9 || failed=1
+  $OUT/encoder-check E10 || failed=1
   ;;
 slowstate)
   echo "== slow-state check"

@@ -74,6 +74,130 @@ func feed(_ enc: HEVCEncoder, count: Int, fps: Double = 60, from: Int = 0, captu
     return start
 }
 
+// E10: incompressible output ignores VT bitrate hints. Only input admission holds the rate.
+if CommandLine.arguments.dropFirst().first == "E10" {
+    let capture = DispatchQueue(label: "capture.budget")
+    let frameBytes = 16_000
+    let target = 500_000.0
+    func waitFor(_ test: () -> Bool) {
+        let deadline = CACurrentMediaTime() + 2
+        while !test(), CACurrentMediaTime() < deadline { Thread.sleep(forTimeInterval: 0.002) }
+    }
+    func budgetEncoder() -> HEVCEncoder {
+        FakeVT.reset(plan: { _, _, _, _ in .returnAfter(0.001) }, frameBytes: frameBytes)
+        let enc = makeEncoder(software: true)
+        enc.setRateTarget(target)
+        // The gauge is installed after the target and admission settings, under the encoder lock.
+        waitFor { Stats.shared.take()["rate.fps"] == 60 }
+        return enc
+    }
+    func send(_ enc: HEVCEncoder, _ seq: Int) {
+        capture.sync { enc.encode(makeFrame(seq: seq), pts: CMTime(value: Int64(seq), timescale: 60)) }
+    }
+
+    do {
+        _ = Stats.shared.take()
+        let enc = budgetEncoder()
+        let session = FakeVT.lastSession
+        let sizes = Shared<[Int]>([])
+        enc.onEncoded = { data, _, _ in sizes.value += [data.count] }
+        let start = feed(enc, count: 600, capture: capture)
+        sleepUntil(start + 10)
+        let bytes = FakeVT.callsOf(session).filter { $0.at < start + 10 }.count * frameBytes
+        let expected = target / 8 * 10
+        print("E10: 60 fps capture, 16 KB frames: \(bytes) bytes / 10 s (target \(Int(expected)))")
+        expect(abs(Double(bytes) - expected) <= expected * 0.1, "admitted bytes stay within 10% of target")
+        expect(!sizes.value.isEmpty && sizes.value.allSatisfy { $0 == frameBytes }, "fake emits 16 KB despite VT bitrate hints")
+        let counts = Stats.shared.take()
+        expect((counts["enc.budgetDrop"] ?? 0) > 500, "budget reports withheld captures")
+        expect(counts["enc.rateDrop"] == counts["enc.budgetDrop"], "budget withholds also count as rate drops")
+        enc.retireRate()
+    }
+
+    // Stop capture during debt: the timer must flush just the newest picture, without a repaint.
+    for keyframe in [false, true] {
+        let enc = budgetEncoder()
+        let session = FakeVT.lastSession
+        let outputs = Outputs()
+        enc.onEncoded = { _, key, _ in
+            outputs.add(key: key)
+        }
+        send(enc, 1)
+        waitFor { outputs.all.count == 1 }
+        send(enc, 2)
+        send(enc, 3)
+        if keyframe { enc.requestKeyframe() }
+        Thread.sleep(forTimeInterval: 0.1)
+        expect(FakeVT.callsOf(session).count == 1, "debt withholds the burst and recovery")
+        waitFor { outputs.all.count == 2 }
+        let calls = FakeVT.callsOf(session)
+        expect(calls.map(\.seq) == [1, 3], "still screen flushes only the newest picture")
+        if calls.count == 2 {
+            expect(calls[1].at - calls[0].at >= 0.15, "pending picture waits for byte debt")
+            expect(calls[1].forced == keyframe, "next admitted picture carries the requested keyframe")
+        }
+        expect(outputs.keyframes == (keyframe ? 2 : 1), "requested recovery is encoded as a keyframe")
+        Thread.sleep(forTimeInterval: 0.3)
+        expect(FakeVT.callsOf(session).count == 2, "pending picture is encoded only once")
+        enc.retireRate()
+    }
+
+    do {
+        let enc = budgetEncoder()
+        let session = FakeVT.lastSession
+        let outputs = Outputs()
+        enc.onEncoded = { _, key, _ in outputs.add(key: key) }
+        send(enc, 1)
+        waitFor { outputs.all.count == 1 }
+        send(enc, 2)
+        let removed = CACurrentMediaTime()
+        enc.setRateTarget(nil)
+        waitFor { outputs.all.count == 2 }
+        expect((FakeVT.callsOf(session).last?.at ?? .infinity) - removed < 0.1,
+               "nil target immediately flushes pending picture despite debt")
+        _ = Stats.shared.take()
+        let printed = capturingStdout { feed(enc, count: 30, from: 3, capture: capture) }
+        Thread.sleep(forTimeInterval: 0.05)
+        let restored = FakeVT.callsOf(session).count - 2
+        // Allow ordinary mailbox replacement when the real-time harness is descheduled.
+        // The counter assertion below separately forbids any rate/budget withholding.
+        expect(restored >= 27, "nil target restores 60 fps capture throughput: \(restored) of 30")
+        let counts = Stats.shared.take()
+        expect(counts["enc.budgetDrop"] == nil && counts["enc.rateDrop"] == nil && counts["rate.fps"] == nil,
+               "rate off adds no budget or rate stats")
+        expect(printed.isEmpty, "rate off adds no stdout")
+        enc.retireRate()
+    }
+    // Long idle time must not bank enough credit for a burst of oversized frames.
+    do {
+        let enc = budgetEncoder()
+        let session = FakeVT.lastSession
+        let outputs = Outputs()
+        enc.onEncoded = { _, key, _ in outputs.add(key: key) }
+        Thread.sleep(forTimeInterval: 0.7)
+        send(enc, 1)
+        waitFor { outputs.all.count == 1 }
+        send(enc, 2)
+        Thread.sleep(forTimeInterval: 0.08)
+        expect(FakeVT.callsOf(session).count == 1, "idle credit is capped at 100 ms")
+        waitFor { outputs.all.count == 2 }
+        let calls = FakeVT.callsOf(session)
+        expect(calls.count == 2 && calls[1].at - calls[0].at >= 0.15,
+               "16 KB costs at least 156 ms after using 100 ms credit")
+        // Retirement discards both debt and the pending picture, and cancels its timer.
+        send(enc, 3)
+        enc.retireRate()
+        send(enc, 4)
+        waitFor { outputs.all.count == 3 }
+        Thread.sleep(forTimeInterval: 0.3)
+        expect(FakeVT.callsOf(session).map(\.seq) == [1, 2, 4],
+               "retirement clears budget and cancels pending flush")
+        withExtendedLifetime(enc) {}
+    }
+    print(failures == 0 ? "PASS: \(checks) byte budget checks" : "FAIL: \(failures) of \(checks) byte budget checks")
+    exit(failures == 0 ? 0 : 1)
+}
+
 // E9 proves the live property/admission wiring with the real encoder and no VT engine.
 if CommandLine.arguments.dropFirst().first == "E9" {
     func property(_ session: Int, _ key: CFString) -> Int? {
@@ -152,10 +276,11 @@ if CommandLine.arguments.dropFirst().first == "E9" {
     capture.sync { kfEnc.encode(makeFrame(seq: 930_002), pts: CMTime(value: 2, timescale: 60)) }
     sleepUntil(t0 + 0.085)
     let beforeTimer = FakeVT.callsOf(kfSession)
-    expect(beforeTimer.count == 2 && beforeTimer[1].forced && beforeTimer[1].seq == 930_002,
-           "keyframeCheck fires on schedule with newest frame despite dropped capture: \(beforeTimer.map { ($0.seq, $0.forced) })")
+    expect(beforeTimer.count == 1, "keyframeCheck preserves the request until rate admission opens")
     sleepUntil(t0 + 0.14)
-    expect(FakeVT.callsOf(kfSession).count == 2, "flushed recovery frame is not re-encoded by the admission timer")
+    let afterTimer = FakeVT.callsOf(kfSession)
+    expect(afterTimer.count == 2 && afterTimer[1].forced && afterTimer[1].seq == 930_002,
+           "next admitted frame carries recovery once, with the newest picture")
 
     // Retiring rate clears rate.fps gauge and makes later setRateTarget calls no-ops.
     _ = Stats.shared.take()
