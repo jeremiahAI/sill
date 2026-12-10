@@ -1,10 +1,10 @@
-"""DeviceFiles and uplink-ledger mutants (iOSClient/DeviceFiles.swift, iOSClient/SessionLink.swift): each must compile
+"""DeviceFiles and uplink-ledger mutants (Sources/SillClientCore/DeviceFiles.swift, Sources/SillClientCore/SessionLink.swift): each must compile
 and make device-files/main.swift fail. usage: mutants.py ROOT"""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import module
-D = "iOSClient/DeviceFiles.swift"
-L = "iOSClient/SessionLink.swift"
+D = "Sources/SillClientCore/DeviceFiles.swift"
+L = "Sources/SillClientCore/SessionLink.swift"
 M = [
     # The window and the uplink ledger
     ("the window ignored", D, "guard let action = o.sender.next(window: window(now: Self.clock())) else { return }",

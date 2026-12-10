@@ -5,7 +5,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "gestures")   # the mutants' sources and binaries
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/TrackpadGestures.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/TrackpadGestures.swift")
 orig = open(SRC).read()
 GATE = "guard fingersDown.count >= 3, !travelled, !holding else"
 ARM = "if !done, !cancelledEarly, let first = three.first, time - first.value.landedAt <= chordWindow {"

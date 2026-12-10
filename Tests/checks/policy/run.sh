@@ -1,5 +1,5 @@
 #!/bin/bash
-# DiscoveryPolicy (iOSClient/DiscoveryPolicy.swift) on its own: when the device looks nearby, its
+# DiscoveryPolicy (Sources/SillClientCore/DiscoveryPolicy.swift) on its own: when the device looks nearby, its
 # rows and the word each ends in, the session's route word, the wired dial, when a reconnect may take
 # a Direct row, the move from AWDL to the network, a live session following the best path (the cable,
 # Wi-Fi, Direct; pathPlan, upWait) and the remote rule, with grids and models of plugs and pulls; a
@@ -16,5 +16,5 @@
 here="$(cd "$(dirname "$0")" && pwd)"
 source "$here/../common.sh"
 if [ "${1:-}" = "--mutants" ]; then run_mutants python3 "$here/mutants.py"; exit; fi
-swiftc -O iOSClient/DiscoveryPolicy.swift "$here/main.swift" "$here/home.swift" "$here/sleep.swift" "$here/records.swift" -o "$out/check"
+swiftc -O Sources/SillClientCore/DiscoveryPolicy.swift "$here/main.swift" "$here/home.swift" "$here/sleep.swift" "$here/records.swift" -o "$out/check"
 "$out/check"

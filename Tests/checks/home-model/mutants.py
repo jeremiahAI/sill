@@ -2,8 +2,8 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import module
-F = "iOSClient/DiscoveryPolicy.swift"
-S = "iOSClient/SavedMacs.swift"
+F = "Sources/SillClientCore/DiscoveryPolicy.swift"
+S = "Sources/SillClientCore/SavedMacs.swift"
 W = "Sources/SillHost/PairingWindow.swift"
 M = [
     ("the card's closed words say a tap is enough (as before the review)", F,

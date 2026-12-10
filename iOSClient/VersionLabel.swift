@@ -1,3 +1,6 @@
+#if canImport(SillClientCore)
+@_spi(iOSApp) import SillClientCore
+#endif
 import Foundation
 
 /// This app's version and build as its bundle says them (CFBundleShortVersionString and

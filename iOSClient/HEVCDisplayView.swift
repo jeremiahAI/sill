@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import UIKit
 import AVFoundation
 import Combine
@@ -624,5 +625,37 @@ struct ZoomedStreamView: View {
         // Drawn past the pane when zoomed, and a clip does not clip hit testing: never a touch's target
         // (sideways the bar comes before the picture, and its buttons' touches must stay theirs).
         .allowsHitTesting(false)
+    }
+}
+
+extension HEVCDisplayView: ClientDisplay {
+    func acceptsActivation(_ notification: Notification) -> Bool {
+        guard let scene = notification.object as? UIScene, let own = window?.windowScene else { return true }
+        return scene === own
+    }
+    func checkPicture(_ reason: String) { _ = checkLayer(reason) }
+    var sceneObject: AnyObject? { window?.windowScene }
+    var sceneInFront: Bool? { window?.windowScene.map { $0.activationState == .foregroundActive } }
+}
+
+extension StreamClient {
+    var pictureInPicture: PictureInPicture { pictureController as! PictureInPicture }
+    var displayView: HEVCDisplayView { display as! HEVCDisplayView }
+}
+
+enum ClientUIIntegration {
+    static func install() {
+        ClientUIHooks.makePictureController = { PictureInPicture(client: $0) }
+        ClientUIHooks.endPicture = { $0.pictureInPicture.end(.sessionEnded, why: $1) }
+        #if DEBUG
+        ClientUIHooks.sessionListed = { InputScript.sessionListed($0); SettingsScript.sessionListed($0) }
+        #endif
+        ClientUIHooks.makeDisplay = { HEVCDisplayView(frame: .zero) }
+        ClientUIHooks.idleUpdate = { DeviceIdleTimer.shared.update() }
+        ClientUIHooks.idleUsed = { DeviceIdleTimer.shared.used() }
+        ClientUIHooks.pictureUpdate = { PictureInPictureHub.shared.update() }
+        ClientUIHooks.pictureUsed = { PictureInPictureHub.shared.used($0) }
+        ClientUIHooks.menusChanged = { MacMenuHub.shared.menusChanged($0) }
+        ClientUIHooks.pictureSupported = { PictureInPicture.supported }
     }
 }

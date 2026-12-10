@@ -5,7 +5,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "picture-fit")
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/PictureFit.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/PictureFit.swift")
 orig = open(SRC).read()
 MUTANTS = [
     ("F1 three pixels to spare", "    static let spare: CGFloat = 2\n", "    static let spare: CGFloat = 3\n"),

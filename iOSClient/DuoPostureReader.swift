@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import SwiftUI
 
 // Feeds DuoPosture (the pure rules, DuoPosture.swift) from iOS 27.1's foldable APIs, and hands the

@@ -5,7 +5,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "phone-portrait")   # the mutants' sources and binaries
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/PhonePortraitLayout.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/PhonePortraitLayout.swift")
 orig = open(SRC).read()
 MUTANTS = {
     "M1 16:9 for 16:10": ("static let aspect: CGFloat = 1.6", "static let aspect: CGFloat = 16.0 / 9.0"),

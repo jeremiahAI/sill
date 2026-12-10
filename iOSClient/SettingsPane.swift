@@ -1,3 +1,6 @@
+#if canImport(SillClientCore)
+@_spi(iOSApp) import SillClientCore
+#endif
 import CoreGraphics
 
 /// Settings as a whole-screen pane on every device and in every layout (docs/settings-pane-plan.md; Noah,

@@ -937,8 +937,14 @@ check(seen.recordings > 15_000 && seen.sinceAsk > 3_000 && seen.lastKeyframe > 3
 // MARK: - The source rules
 
 let root = ProcessInfo.processInfo.environment["SILL_CHECK_ROOT"] ?? FileManager.default.currentDirectoryPath
-func source(_ path: String) -> String { (try? String(contentsOfFile: root + "/" + path, encoding: .utf8)) ?? "" }
-let iosFiles = ((try? FileManager.default.contentsOfDirectory(atPath: root + "/iOSClient")) ?? []).filter { $0.hasSuffix(".swift") }.sorted()
+/// A file of the iOS app: iOSClient/, or Sources/SillClientCore/ for the code the Mac viewer shares.
+func source(_ path: String) -> String {
+    if let text = try? String(contentsOfFile: root + "/" + path, encoding: .utf8) { return text }
+    guard path.hasPrefix("iOSClient/") else { return "" }
+    return (try? String(contentsOfFile: root + "/Sources/SillClientCore/" + path.dropFirst("iOSClient/".count), encoding: .utf8)) ?? ""
+}
+let iosFiles = (["/iOSClient", "/Sources/SillClientCore"].flatMap { (try? FileManager.default.contentsOfDirectory(atPath: root + $0)) ?? [] })
+    .filter { $0.hasSuffix(".swift") }.sorted()
 check(iosFiles.count > 50, "the iOS app's sources read: \(iosFiles.count) in \(root)/iOSClient")
 /// The files that name the Documents directory.
 func namesDocuments(_ files: [(name: String, text: String)]) -> [String] {

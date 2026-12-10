@@ -1,11 +1,11 @@
-"""Each mutant changes iOSClient/FullScreenPolicy.swift in one place and must fail the check (main.swift).
+"""Each mutant changes Sources/SillClientCore/FullScreenPolicy.swift in one place and must fail the check (main.swift).
 usage: mutants.py"""
 import os, subprocess, sys
 SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))
 OUT = os.path.join(ROOT, ".build", "checks", "full-screen")
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/FullScreenPolicy.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/FullScreenPolicy.swift")
 orig = open(SRC).read()
 MUTANTS = {
     # EdgeSwipe: the band, the judging distance, the direction, the clock, a second finger, the lift.
@@ -117,8 +117,8 @@ for name, (old, new) in MUTANTS.items():
         print(f"{name}: NOT APPLIED (pattern found {orig.count(old)} times)"); continue
     path = os.path.join(OUT, "mutant.swift")
     open(path, "w").write(orig.replace(old, new))
-    b = subprocess.run(["swiftc", "-O", path, os.path.join(ROOT, "iOSClient/DuoPosture.swift"),
-                        os.path.join(ROOT, "iOSClient/PhonePortraitLayout.swift"), os.path.join(SP, "main.swift"),
+    b = subprocess.run(["swiftc", "-O", path, os.path.join(ROOT, "Sources/SillClientCore/DuoPosture.swift"),
+                        os.path.join(ROOT, "Sources/SillClientCore/PhonePortraitLayout.swift"), os.path.join(SP, "main.swift"),
                         "-o", os.path.join(OUT, "mutant")],
                        capture_output=True, text=True)
     if b.returncode != 0:

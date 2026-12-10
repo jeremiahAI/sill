@@ -6,7 +6,7 @@ ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "phone-keyboard-lift")   # the mutants' sources and binaries
 os.makedirs(OUT, exist_ok=True)
 SRC = os.path.join(ROOT, "iOSClient/PhoneKeyboardLift.swift")
-LAYOUT = os.path.join(ROOT, "iOSClient/PhonePortraitLayout.swift")
+LAYOUT = os.path.join(ROOT, "Sources/SillClientCore/PhonePortraitLayout.swift")
 orig = open(SRC).read()
 MUTANTS = {
     # The key row's clearance and the lift.

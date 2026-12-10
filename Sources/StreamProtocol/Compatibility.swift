@@ -102,6 +102,10 @@ public struct SillVersion: Comparable, Hashable, Sendable, CustomStringConvertib
 /// connection, whose one message is kind 19. Every field is optional: `{}` decodes, so a host never
 /// fails on a thin hello.
 public struct Hello: Codable, Sendable, Equatable {
+    /// Client OS: "macos", "windows", "android" or "ios". Missing on older clients.
+    public var platform: String?
+    /// "exact": modifiers have already been remapped; inject them literally.
+    public var keys: String?
     /// CFBundleShortVersionString: "1.0" (the iOS project's MARKETING_VERSION). What a host's floor
     /// compares (DeviceGate).
     public var appVersion: String?
@@ -129,7 +133,9 @@ public struct Hello: Codable, Sendable, Equatable {
     public var textFocus: Int?
 
     public init(appVersion: String? = nil, build: String? = nil, protocol: Int? = nil, device: String? = nil,
-                audio: [String]? = nil, offConsoleView: Int? = nil, files: Int? = nil, textFocus: Int? = nil) {
+                audio: [String]? = nil, offConsoleView: Int? = nil, files: Int? = nil, platform: String? = nil, keys: String? = nil,
+                textFocus: Int? = nil) {
+        self.platform = platform; self.keys = keys
         self.appVersion = appVersion; self.build = build; self.protocol = `protocol`; self.device = device
         self.audio = audio
         self.offConsoleView = offConsoleView

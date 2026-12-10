@@ -1,5 +1,5 @@
 #!/bin/bash
-# DeviceFiles (iOSClient/DeviceFiles.swift; docs/files-plan.md §8) and SessionLink's uplink ledger, a device's
+# DeviceFiles (Sources/SillClientCore/DeviceFiles.swift; docs/files-plan.md §8) and SessionLink's uplink ledger, a device's
 # transfers into the Mac's own FileHub over loopback (a stand-in Mac that reads its connections as StreamServer
 # does), on a scratch folder of its own under .build/checks/device-files (never ~/Downloads): files whole and
 # hashed, never more than the window unacknowledged, a cancel, a hold, a lost connection, the Mac's refusals and

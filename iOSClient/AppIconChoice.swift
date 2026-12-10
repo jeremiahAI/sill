@@ -1,3 +1,6 @@
+#if canImport(SillClientCore)
+@_spi(iOSApp) import SillClientCore
+#endif
 import Foundation
 
 /// The Home Screen icon of Sill for iPhone and iPad, the person's choice in Settings, beside the app's version

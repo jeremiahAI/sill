@@ -1362,7 +1362,12 @@ for vd in [nil, false, true] as [Bool?] { for apps in [nil, false, true] as [Boo
 } } }
 check(newCombos == 864, "What's New's combinations: \(newCombos)")
 // Its words are their screens' own (the files this check does not compile, read as text).
-func source(_ path: String) -> String { (try? String(contentsOfFile: path, encoding: .utf8)) ?? "" }
+/// A file of the iOS app: iOSClient/, or Sources/SillClientCore/ for the code the Mac viewer shares.
+func source(_ path: String) -> String {
+    if let text = try? String(contentsOfFile: path, encoding: .utf8) { return text }
+    guard path.hasPrefix("iOSClient/") else { return "" }
+    return (try? String(contentsOfFile: "Sources/SillClientCore/" + path.dropFirst("iOSClient/".count), encoding: .utf8)) ?? ""
+}
 check(source("iOSClient/HostSettingsPanel.swift").contains("AdaptiveRow(title: \"\(TourPolicy.touchModeTitle)\", since: nil)")
       && TouchMode.trackpad.title == "Trackpad" && AppIconChoice.Copy.title == "App Icon", "Touch Mode's row, its Trackpad and App Icon as Settings writes them")
 check(source("iOSClient/KeyChords.swift").contains("static let title = \"\(TourPolicy.holdToLockTitle)\"")

@@ -1,3 +1,4 @@
+@_spi(iOSApp) import SillClientCore
 import AVFoundation
 import AVKit
 import UIKit

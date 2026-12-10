@@ -1,8 +1,8 @@
 # Compiled as one module by ../module.py, each file's `import StreamProtocol` dropped, with main.swift.
 Sources/StreamProtocol/*.swift
-iOSClient/DiscoveryPolicy.swift
-iOSClient/SavedMacs.swift
+Sources/SillClientCore/DiscoveryPolicy.swift
+Sources/SillClientCore/SavedMacs.swift
 Sources/SillHost/PairingWindow.swift
 Sources/SillHost/OriginPolicy.swift
 Sources/SillHost/DoorPolicy.swift
-iOSClient/GoodbyePolicy.swift
+Sources/SillClientCore/GoodbyePolicy.swift

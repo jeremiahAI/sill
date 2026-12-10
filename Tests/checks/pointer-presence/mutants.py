@@ -1,8 +1,8 @@
-"""H3 (docs/pointer-visibility-plan.md) mutants of iOSClient/PointerPresence.swift: each changes it in one
+"""H3 (docs/pointer-visibility-plan.md) mutants of Sources/SillClientCore/PointerPresence.swift: each changes it in one
 place, is compiled with the check and must make it fail. usage: mutants.py WORKTREE"""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
-F = os.path.join(WT, "iOSClient/PointerPresence.swift")
+F = os.path.join(WT, "Sources/SillClientCore/PointerPresence.swift")
 MUTANTS = [
     # The sprite
     ("no portrait check", "                guard portrait else { return nil }\n", ""),

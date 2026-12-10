@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import module
 W = "Sources/StreamProtocol/Files.swift"
 P = "Sources/StreamProtocol/FilePolicy.swift"
-DW = "iOSClient/FilesCopy+Device.swift"
+DW = "Sources/SillClientCore/FilesCopy+Device.swift"
 K = "Sources/StreamProtocol/StreamMessage.swift"
 M = [
     # The wire.
@@ -138,7 +138,7 @@ M = [
     ("sizes in binary units", P, 'let units: [(Double, String)] = [(1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "KB")]',
      'let units: [(Double, String)] = [(1_099_511_627_776, "TB"), (1_073_741_824, "GB"), (1_048_576, "MB"), (1_024, "KB")]'),
     ("the refusals' line counts zeros", P, "guard let n = counts[r.rawValue], n > 0 else { return nil }", "guard let n = counts[r.rawValue] else { return nil }"),
-    # The device's words and rows (iOSClient/FilesCopy+Device.swift).
+    # The device's words and rows (Sources/SillClientCore/FilesCopy+Device.swift).
     ("the rows enabled while busy", DW, "case .yes: return Rows(shown: true, enabled: true)\n        case .older, .off, .notPaired, .busy:",
      "case .yes, .busy: return Rows(shown: true, enabled: true)\n        case .older, .off, .notPaired:"),
     ("the rows shown for the CLI", DW, "case .hidden: return Rows(shown: false, enabled: false)", "case .hidden: return Rows(shown: true, enabled: false)"),

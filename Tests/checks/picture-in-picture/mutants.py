@@ -5,7 +5,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "picture-in-picture")
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/PictureInPicturePolicy.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/PictureInPicturePolicy.swift")
 orig = open(SRC).read()
 Q = "s.switchOn && s.supported && s.connected && s.streaming && s.pictureCame && !s.covered"
 TIE = "if (w.lastUsedAt ?? -.infinity) > (b.lastUsedAt ?? -.infinity) { best = w }"

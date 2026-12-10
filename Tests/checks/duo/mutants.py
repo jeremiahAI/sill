@@ -1,11 +1,11 @@
-"""Mutants of iOSClient/DuoPosture.swift (docs/iphone-duo-plan.md): each changes it in one place and must
+"""Mutants of Sources/SillClientCore/DuoPosture.swift (docs/iphone-duo-plan.md): each changes it in one place and must
 fail the check (main.swift). usage: mutants.py"""
 import os, subprocess, sys
 SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "duo")          # the mutants' sources and binaries
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/DuoPosture.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/DuoPosture.swift")
 orig = open(SRC).read()
 MUTANTS = {
     # The posture.

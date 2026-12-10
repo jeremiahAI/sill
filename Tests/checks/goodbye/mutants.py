@@ -2,7 +2,7 @@
 with the check by build.sh and must make it fail. usage: mutants.py WORKTREE"""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
-F = os.path.join(WT, "iOSClient/GoodbyePolicy.swift")
+F = os.path.join(WT, "Sources/SillClientCore/GoodbyePolicy.swift")
 MUTANTS = [
     ("an unknown reason reconnects unless told not to", "GoodbyePolicy.swift", "let reconnect = goodbye.reconnect == true", "let reconnect = goodbye.reconnect != false"),
     ("the host's message ignored", "GoodbyePolicy.swift", "return Outcome(text: message(goodbye) ?? own, reconnect: reconnect, remoteAllowed: saved, isNotice: true)", "return Outcome(text: own, reconnect: reconnect, remoteAllowed: saved, isNotice: true)"),

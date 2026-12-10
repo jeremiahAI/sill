@@ -7,12 +7,12 @@ usage: mutants.py WORKTREE [NAME …]: with names, only the mutants whose name h
 cases runs its own and those it touches)."""
 import os, subprocess, sys, tempfile
 WT = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
-F = os.path.join(WT, "iOSClient/TourPolicy.swift")
-LAYOUT = os.path.join(WT, "iOSClient/PhonePortraitLayout.swift")
+F = os.path.join(WT, "Sources/SillClientCore/TourPolicy.swift")
+LAYOUT = os.path.join(WT, "Sources/SillClientCore/PhonePortraitLayout.swift")
 # Every file the check compiles but main.swift (run.sh's line).
 SOURCES = [F, LAYOUT] + [os.path.join(WT, p) for p in [
-    "iOSClient/DuoPosture.swift", "iOSClient/TouchHold.swift", "iOSClient/PhoneKeyRow.swift", "iOSClient/PhoneKeyboardLift.swift",
-    "iOSClient/FullScreenPolicy.swift", "iOSClient/PointerPresence.swift", "iOSClient/AppIconChoice.swift",
+    "Sources/SillClientCore/DuoPosture.swift", "Sources/SillClientCore/TouchHold.swift", "Sources/SillClientCore/PhoneKeyRow.swift", "iOSClient/PhoneKeyboardLift.swift",
+    "Sources/SillClientCore/FullScreenPolicy.swift", "Sources/SillClientCore/PointerPresence.swift", "iOSClient/AppIconChoice.swift",
     "Sources/StreamProtocol/VirtualDesktopWords.swift"]]
 MUTANTS = [
     # When it shows by itself.

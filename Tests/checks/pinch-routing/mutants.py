@@ -7,7 +7,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "pinch-routing")
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/PinchRouting.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/PinchRouting.swift")
 orig = open(SRC).read()
 RULE = "        if zoomOnMac && macTakesPinch { return .mac }\n        return source == .fingers ? .picture : .none\n"
 MUTANTS = [

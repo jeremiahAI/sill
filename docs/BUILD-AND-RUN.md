@@ -702,3 +702,36 @@ moved there first), and the stats count `in.pinchPhase` and `in.pinchTimeout`; `
 `"degrees"`) sends one, to a `--synthetic` host on this Mac only. From the device, `-SillInputScript '<t> pinch 1.5'`
 (the picture's pinch through the stroke rule's own path) sends the Mac's pinch under `-Sill.pinchZoomsMac 1`, with
 `-SillLive 1` against such a host only (not yet run: it needs a live simulator). Photos: `Scripts/harness-photos/pinch-duo.cases` and `pinch-ipad.cases`.
+
+
+## Shared viewer core
+
+`SillClientCore` is a SwiftPM library for macOS 14 and iOS 17. It owns discovery, pairing, identity,
+saved hosts, session hand-over, framing, input, clipboard, files, recording and audio output. The
+AAC decoder and playout remain in the existing `SillAudio` dependency, shared with the host.
+
+A native viewer uses `SillClient`: its published `state`, browsing, connect/pair/disconnect, source
+selection, input, viewport and settings methods, and parameter-set/frame/blank callbacks. Create
+and call it on the main thread; video callbacks run on the serial network queue. No native Mac UI
+is included. The iOS app imports the `iOSApp` SPI to retain its existing UI integration; UIKit and
+SwiftUI views stay in `iOSClient`. `ClientUIIntegration.install()` installs the renderer, idle timer,
+Picture in Picture and menu adapters before the first client is created.
+
+`Platform` bridges images, pasteboard, device identity, screen facts, lifecycle notifications,
+background-task bookkeeping, accessibility and haptics. iOS forwards to the original UIKit APIs;
+macOS uses AppKit services and has no haptic feedback. Audio output uses AVAudioEngine on both;
+iOS audio-session handling remains conditional on UIKit.
+
+`SillLink` is the message transport seam with control/input/video/audio/bulk lanes, peer fingerprint,
+ALPN, close and receive callbacks. `NWConnectionLink` is its sole production implementation;
+TCP keeps the same total message order and exact framing across lanes. Connection establishment
+and route discovery still use Network.framework. SessionLink's fences and uplink ledger remain
+above the seam. A socket-free test transport verifies the ordering rules.
+
+Run `swift build --target SillClientCore`, `swift build`, and `swift test`. The package tests load
+`Tests/Fixtures/wire`: eleven canonical `.hex`/`.json` pairs plus their README. Each hex file is a
+complete 14-byte-header frame, timestamp 1765300000.5. JSON files contain metadata and a parsed
+payload or decoded binary fields. Header bytes are exact; JSON key order is unspecified. Kind 18
+verifies the signature over its original info bytes with the disposable test key, including `os`.
+No production identity is included. See [Sill Viewer](SILL-VIEWER.md) for the native Mac viewer,
+its bundle script, keyboard capture, and headless VTDecompressionSession test mode.

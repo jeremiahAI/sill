@@ -12,9 +12,9 @@ root="$(cd "$here/../.." && pwd)"
 out="$root/.build/recording-check"
 src="$out/src"
 rm -rf "$src"; mkdir -p "$src"
-for f in "$root"/Sources/StreamProtocol/*.swift "$root/Sources/SillAudio/AudioDecoder.swift" "$root/iOSClient/KeyframeRecovery.swift" \
-         "$root/iOSClient/RecordingPolicy.swift" "$root/iOSClient/RecordingClock.swift" "$root/iOSClient/RecordedSound.swift" \
-         "$root/iOSClient/StreamRecorder.swift"; do
+for f in "$root"/Sources/StreamProtocol/*.swift "$root/Sources/SillAudio/AudioDecoder.swift" "$root/Sources/SillClientCore/KeyframeRecovery.swift" \
+         "$root/Sources/SillClientCore/RecordingPolicy.swift" "$root/Sources/SillClientCore/RecordingClock.swift" "$root/Sources/SillClientCore/RecordedSound.swift" \
+         "$root/Sources/SillClientCore/StreamRecorder.swift"; do
     grep -v -E '^import (StreamProtocol|SillAudio)$' "$f" > "$src/$(basename "$f")"
 done
 cp "$here/recordcheck.swift" "$src/main.swift"

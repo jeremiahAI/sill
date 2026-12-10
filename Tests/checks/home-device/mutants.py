@@ -2,7 +2,7 @@
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import module
-F = "iOSClient/DiscoveryPolicy.swift"
+F = "Sources/SillClientCore/DiscoveryPolicy.swift"
 M = [
     ("rowWord: a homeTLS Mac without p shows its method in DEBUG (a downgrade)", F, "            return debug && !homeTLS ? .method(method) : .updateSill", "            return debug ? .method(method) : .updateSill"),
     ("rowWord: Release shows a plain door's method", F, "            return debug && !homeTLS ? .method(method) : .updateSill", "            return !homeTLS ? .method(method) : .updateSill"),

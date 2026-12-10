@@ -5,7 +5,7 @@ SP = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(SP, "..", "..", ".."))   # the repository
 OUT = os.path.join(ROOT, ".build", "checks", "device-idle")
 os.makedirs(OUT, exist_ok=True)
-SRC = os.path.join(ROOT, "iOSClient/DeviceIdlePolicy.swift")
+SRC = os.path.join(ROOT, "Sources/SillClientCore/DeviceIdlePolicy.swift")
 orig = open(SRC).read()
 GUARD = "guard w.foregroundActive, w.streaming, let used = w.lastUsedAt else { return nil }"
 MUTANTS = [
