@@ -2035,6 +2035,7 @@ final class StreamServer {
     private func deliverMessage(_ header: StreamMessage, client: Client, reading: LockPolicy.Reading? = nil, resume: () -> Void) {
         let c = client.connection
         let payload = header.payload
+        InputTiming.applied(header)
         // The lock's reading as this message arrived (LockPolicy): the coordinator judges it by the
         // more restrictive of this and the reading when it handles it.
         let arrived = reading.map { max($0, self.lockGate.reading) } ?? self.lockGate.reading
