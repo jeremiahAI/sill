@@ -28,8 +28,10 @@ Nearby hosts use `_sill._tcp`; saved hosts retain the core's pinned connection a
 pairing behavior. Select a host or choose **Add by Address…**. Paste a `sill:`
 link or enter the host's address. Leave the pairing code empty for an already paired
 device; if the host requests pairing, the sheet focuses the code field. Addresses with an
-explicit non-7455 port use the home/plain door (including synthetic hosts); port
-7455 uses TLS. Hosts discovered through Bonjour use their advertised door policy.
+explicit non-7455 port try TLS first, then retry once as plain TCP if the peer
+cannot complete TLS. Refusal and timeout do not trigger a plain retry. Port 7455
+and addresses without a port use TLS.
+Hosts discovered through Bonjour use their advertised door policy.
 The app reads an existing local host identity and recognition key without creating
 one or prompting, to hide its own host. `--allow-self` or `defaults write
 me.saffer.sill.mac AllowSelf -bool YES` permits self-connections. A host key
@@ -41,6 +43,9 @@ Windows hosts default to Mac shortcuts (Command becomes Control, Control becomes
 GUI). **Exact keys** preserves physical modifiers. Both modes advertise
 `platform: "macos", keys: "exact"`; the host never applies an additional alias.
 The viewer never advertises or sets `textFocus`.
+
+Without Capture Keyboard, ⌘K, ⌘W, ⌘Q and other menu shortcuts act on the viewer,
+like Screen Sharing. Turn on **View > Capture Keyboard** to send them to the remote host.
 
 **Capture keyboard** requests Accessibility access. While its stream window is key,
 a session event tap captures system shortcuts. Press Control and Option together
@@ -88,3 +93,7 @@ Ordering is guaranteed only within a lane. Future QUIC generation 2 datagrams ma
 lose whole video/audio messages. The decoder waits for a keyframe after decode
 trouble and requests kind 44 with the core's retry/backoff policy; source selection
 is never used as recovery. Audio uses the existing loss-aware playout model.
+
+## Known issues / follow-ups
+
+- The IME candidate window anchors to the whole stream view instead of the text caret.

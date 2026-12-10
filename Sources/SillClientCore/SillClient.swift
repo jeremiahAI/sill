@@ -141,7 +141,12 @@ public final class SillClient: ObservableObject {
 
     public func connect(address raw: String) throws {
         let address = try AddressParser.parse(raw).get()
-        _ = client.connect(to: .hostPort(host: .init(address.host), port: .init(rawValue: UInt16(address.port ?? 7455))!), name: raw, trust: (address.port ?? 7455) == 7455 ? .open(seen: nil) : .plain)
+        let port = address.port ?? 7455
+        let endpoint = NWEndpoint.hostPort(host: .init(address.host), port: .init(rawValue: UInt16(port))!)
+        // Port 7455 is the remote (TLS) door. Another port tries TLS first and, if the peer cannot
+        // speak it, retries once as plain: before this, any other port was always dialed plain.
+        _ = client.connect(to: endpoint, name: raw, trust: TypedAddressDialPolicy.initialTrust(),
+                           typedCustomPort: address.port)
     }
     public func reportVideoSize(_ size: CGSize) { client.videoSize = size; client.pointerFrameChanged(); client.renderPointer() }
     public var receivedBytes: Int { client.receivedBytes }

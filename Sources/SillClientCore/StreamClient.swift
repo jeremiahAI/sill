@@ -2188,10 +2188,11 @@ import StreamProtocol
     /// as before; or TLS, pinned as the trust says, and connected at its first window list
     /// (`homeSessionReady`), since with TLS 1.3 the connection is ready before the Mac has judged
     /// this device's key. `row`: the row it was dialed from. False when a TLS dial finds no key and
-    /// none can be made (the status says so).
+    /// none can be made (the status says so). `typedCustomPort` opts an unknown typed
+    /// custom port into one plain retry if TLS fails before ready; never carried to that retry.
     @discardableResult
     public func connect(to endpoint: NWEndpoint, name: String, peerToPeer: Bool = false, macID: String? = nil, fallback: NWEndpoint? = nil,
-                 trust: DiscoveryPolicy.HomeTrust = .plain, row: HomeRow? = nil) -> Bool {
+                 trust: DiscoveryPolicy.HomeTrust = .plain, row: HomeRow? = nil, typedCustomPort: Int? = nil) -> Bool {
         // A TLS dial's parameters need this device's key, made now at its first one. A pin refused
         // (-9808) ends the dial as its `.waiting` would have: a Bonjour row's connection never says
         // so itself, it prepares again and again (DeviceTLS.options), and the tap's "Connecting to…"
@@ -2282,6 +2283,14 @@ import StreamProtocol
                 self.startMeasuring(c, remote: false)   // before the first read, so the first window is this connection's alone
                 self.startReading(c)
             case .waiting(let e):
+                if TypedAddressDialPolicy.permitsPlainRetry(port: typedCustomPort, trust: trust, wasReady: wasReady, error: e) {
+                    DispatchQueue.main.async {
+                        guard self.connection === c, c.state != .ready,
+                              self.session?.home == .open(seen: nil) else { return }
+                        self.connect(to: endpoint, name: name, trust: .plain)
+                    }
+                    return
+                }
                 print("connection waiting: \(e)")
                 // Once `c` carries the session (a wired dial's too), waiting again means its path is gone.
                 self.sessionWaiting(c)
@@ -2315,6 +2324,15 @@ import StreamProtocol
                     c.cancel()
                 }
             case .failed(let e):
+                if TypedAddressDialPolicy.permitsPlainRetry(port: typedCustomPort, trust: trust, wasReady: wasReady, error: e) {
+                    DispatchQueue.main.async {
+                        guard self.connection === c, c.state != .ready,
+                              self.session?.home == .open(seen: nil) else { return }
+                        self.connect(to: endpoint, name: name, trust: .plain)
+                    }
+                    // The replacement cancels c; its callbacks then fail the identity guard.
+                    return
+                }
                 print("connection failed: \(e)")
                 if let fallback {
                     // Queued before the cancel's .cancelled, whose connectionLost then finds `c`

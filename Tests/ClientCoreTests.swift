@@ -1,6 +1,8 @@
 import Foundation
 import Network
 import XCTest
+import Testing
+import Security
 import StreamProtocol
 @_spi(iOSApp) @testable import SillClientCore
 
@@ -102,5 +104,41 @@ final class ClientCoreTests: XCTestCase {
         XCTAssertEqual(transport.sent.map(\.0), [frame(1), frame(2), frame(3)])
         XCTAssertEqual(session.inputsOnSession, 3)
         transport.finishSends()
+    }
+}
+
+struct TypedAddressDialPolicyTests {
+    @Test func typedAddressStartsWithTLS() {
+        #expect(TypedAddressDialPolicy.initialTrust() == .open(seen: nil))
+    }
+
+    @Test func customPortRetriesOnlyBeforeTLSReady() {
+        let failures: [NWError] = [
+            .tls(errSSLProtocol), .tls(errSSLNegotiation), .tls(errSSLPeerHandshakeFail), .tls(errSSLHandshakeFail), .tls(errSSLPeerProtocolVersion),
+            .tls(errSSLClosedGraceful), .tls(errSSLClosedAbort), .tls(errSSLClosedNoNotify), .tls(errSSLRecordOverflow),
+            .tls(errSSLUnexpectedRecord), .posix(.ECONNRESET), .posix(.ECONNABORTED), .posix(.EPROTO)
+        ]
+        for error in failures {
+            #expect(TypedAddressDialPolicy.permitsPlainRetry(port: 17455, trust: .open(seen: nil), wasReady: false, error: error))
+            #expect(!TypedAddressDialPolicy.permitsPlainRetry(port: 17455, trust: .open(seen: nil), wasReady: true, error: error))
+            for port: Int? in [nil, 7455] {
+                #expect(!TypedAddressDialPolicy.permitsPlainRetry(port: port, trust: .open(seen: nil), wasReady: false, error: error))
+            }
+            // Plain retry cannot itself retry; saved and session pins never downgrade.
+            for trust: DiscoveryPolicy.HomeTrust in [.plain, .saved(pin: Data([1])), .open(seen: Data([1]))] {
+                #expect(!TypedAddressDialPolicy.permitsPlainRetry(port: 17455, trust: trust, wasReady: false, error: error))
+            }
+        }
+    }
+
+    @Test func transportAndCertificateFailuresDoNotRetry() {
+        let failures: [NWError] = [
+            .posix(.ECONNREFUSED), .posix(.ETIMEDOUT), .posix(.ENETUNREACH), .dns(-65538),
+            .tls(errSSLBadCert), .tls(errSSLPeerBadCert), .tls(errSSLXCertChainInvalid),
+            .tls(errSSLUnknownRootCert), .tls(errSSLCertExpired), .tls(errSSLPeerCertUnknown)
+        ]
+        for error in failures {
+            #expect(!TypedAddressDialPolicy.permitsPlainRetry(port: 17455, trust: .open(seen: nil), wasReady: false, error: error))
+        }
     }
 }
