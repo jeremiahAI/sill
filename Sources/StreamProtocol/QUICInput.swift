@@ -53,12 +53,14 @@ public struct QUICInputSequencer {
     public private(set) var next: UInt64 = 1 // no wrap into another event at UInt32.max
     public private(set) var lastMove: UInt32 = 0
     public private(set) var counters = Counters()
+    /// About 30 s of scripted input at 133 events a second: a lost stream record can take seconds
+    /// to be resent under loss, and every later event waits for it.
+    public static let holdLimit = 4096
     private var held: [UInt32: StreamMessage] = [:]
     private struct Arrival { var stream: Double?; var copy: Double? }
     private var arrivals: [UInt32: Arrival] = [:]
-    // Keep only unmatched arrivals (plus held records). Once both carriers arrived and the
-    // record was applied, seq < next with no entry proves it was already measured. This makes
-    // late matches exact without retaining every duplicate for the lifetime of a session.
+    // Gap diagnostics retain at most 1,024 recent records plus the bounded held records.
+    // Evicting a diagnostic never changes ordering or duplicate suppression.
     public init() {}
     public mutating func takeCounters() -> Counters {
         let result = counters; counters = Counters(); return result
@@ -75,13 +77,17 @@ public struct QUICInputSequencer {
         if !bothBefore, let stream = arrival.stream, let copy = arrival.copy {
             counters.maxGapMilliseconds = max(counters.maxGapMilliseconds, abs(stream - copy) * 1000)
         }
+        if arrivals.count >= 1024 {
+            let floor = next > 1024 ? next - 1024 : 0
+            arrivals = arrivals.filter { UInt64($0.key) >= floor }
+        }
         arrivals[seq] = arrival
         if UInt64(seq) < next, arrival.stream != nil, arrival.copy != nil { arrivals[seq] = nil }
         if UInt64(seq) < next || held[seq] != nil {
             counters.dupDropped += 1; return []
         }
         if UInt64(seq) > next {
-            guard held.count < 256 else { throw ProtocolError.holdOverflow }
+            guard held.count < Self.holdLimit else { throw ProtocolError.holdOverflow }
             held[seq] = message; counters.held += 1; return []
         }
         var result: [Record] = []

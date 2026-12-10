@@ -348,3 +348,63 @@ No generation-2 client exists yet. Android interoperability (including live extr
 races), loss/reassembly timing, actual pacing, input latency and physical input remain end-to-end
 validation. The pure check's reassembler proves byte/erasure recovery, not Android's frame deadline
 or decode behavior; macOS 14/15/Intel runtime behavior also remains untested here.
+
+### Rate control (step 2, section 6)
+
+- `QUICRate.swift` implements the version-1 type-2 parser, wrapping-clock delay trend,
+  adaptive overuse threshold, 500 ms received-rate window and bounded controller as pure
+  values with supplied times. Duplicate/old report sequences are ignored; missing reports
+  lose only their samples. Silence while sending halves the target once a second; active
+  sends check that deadline so it does not depend on the housekeeping sweep's alignment.
+- Each generation-2 connection retains two seconds of frame send metadata (first/last
+  packet timestamps and packet count). The send loop stamps the header at handoff, after
+  parity calculation. The stream uses the lowest connection target; TCP/generation 1 keep
+  their existing pacing and LinkJudge. Additive increase uses ClientStats RTT, with a
+  100 ms initial estimate until one is reported.
+- Software and low-latency encoders update live AverageBitRate/DataRateLimits, subject to
+  the 200 ms/5% rule and pixel-rate floor. Normal hardware goes straight to frame admission;
+  live-rate encoders do so after two seconds below the floor. ExpectedFrameRate follows
+  the admission steps, with two seconds of 1.5× current-fps headroom before each upward step
+  (the next step must also fit the target).
+  No rate-control action restarts the encoder. The last generation-2 departure restores
+  the running pair's configured bitrate/fps. Stats exposes all six `rate.*` counters/gauges,
+  omitted outside rate-controlled streaming; no new standalone CLI lines.
+- Removed the diagnosis `dbg.*` counters and datagram backlog budget. Video expiration is
+  500 ms; delta parity is R=1 at loss >=1%. All review findings 7a–7e were real and fixed:
+  unavailable-flow/packetization keyframe requests use remoteKeyframeDue; clean datagram
+  EOF ends that receive loop; send flows require >=1100 bytes and a ready flow wins the
+  extraction race; unmatched input timing history is bounded (1,024 recent applied records
+  plus the bounded held records, with at most one insertion of slack); reliable input EOF
+  cancels the session so held records cannot persist forever.
+- `Tests/checks/quic-rate/run.sh` is included by run-all.sh's existing directory discovery.
+  It checks the exact 41-byte vector, malformed packets, delay/rate runs, wraps, report gaps,
+  silence, bounds and actuator policy. The datagram check adds the exact 1% parity boundary
+  and unmatched-input history checks. Encoder-check build inputs include the new pure policy.
+
+Verification for section 6:
+- Final release build passes with local module/cache paths, `--disable-sandbox --cache-path
+  .build/swiftpm-cache -debug-info-format none` (36.53 s); only user-cache access warnings.
+  The literal `swift build -c release` is denied access to the external module cache.
+  Logs: `.build/rate-build-literal.log`, `.build/rate-build-final.log`.
+- Pure rate check: 476 assertions pass. Datagram/input check: 20,429 assertions pass.
+  Stand-in VideoToolbox rate wiring: 21 assertions pass, including live properties, actual
+  frame admission/restoration and no rate-induced slow-state replacement. Logs:
+  `.build/rate-focused-final.log`, `.build/rate-focused.log`, `.build/rate-actuator-check.log`.
+- The broader encoder harness has three existing probe retention/count failures; the same
+  three reproduce with HEAD's encoder and harness (108/111 pass in both). E7 without recycling
+  and E8 LTR pass (12 and 23 checks). Logs: `.build/rate-encoder-check.log`,
+  `.build/rate-encoder-baseline/run.log`. No hardware encoder or live host was opened.
+- HEAD/current non-QUIC Stats fixtures have byte-identical 147-byte stdout (`cmp`), covering
+  idle, active, counted and quiet ticks: `.build/rate-stdout/{base,new}/stdout`. Live CLI
+  startup/device interoperability is not claimed. No commit, push or staging; the root contract
+  remains untracked and unchanged.
+- Full `Tests/checks/run-all.sh`: all 104 folders ran; 89 passed initially. The new README's
+  missing catalog format was corrected and repo-rules now passes 13/13, giving 90 passing
+  folders with 14 environment failures remaining: asc (nested sandbox); audio-codec (AAC-ELD
+  format); device-files (200 s listener timeout); fence/message-reader (loopback listeners,
+  plus fence's TLS identity); file-hub/file-store (free-space/download metadata); files
+  (media UTTypes); home-model/home-records/protocol (key/identity creation); installed-apps
+  (package metadata); release-ios (process enumeration/timeout checks); test-host (Calculator
+  signing identity). These match the previously recorded environment limitations. Logs:
+  `.build/rate-all.log`, `.build/rate-repo-rules.log`. All three QUIC suites pass in the full
+  run (rate 476, datagrams 20,429, channels 1,754). `git diff --check` passes.

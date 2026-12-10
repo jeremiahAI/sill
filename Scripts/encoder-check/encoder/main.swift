@@ -74,6 +74,105 @@ func feed(_ enc: HEVCEncoder, count: Int, fps: Double = 60, from: Int = 0, captu
     return start
 }
 
+// E9 proves the live property/admission wiring with the real encoder and no VT engine.
+if CommandLine.arguments.dropFirst().first == "E9" {
+    func property(_ session: Int, _ key: CFString) -> Int? {
+        FakeVT.lock.run { (FakeVT.propertyValues[session]?[key as String] as? NSNumber)?.intValue }
+    }
+    func waitFor(_ test: () -> Bool) {
+        let deadline = CACurrentMediaTime() + 2
+        while !test(), CACurrentMediaTime() < deadline { Thread.sleep(forTimeInterval: 0.005) }
+    }
+    let capture = DispatchQueue(label: "capture.rate")
+    for (software, mode) in [(false, EncoderMode.Mode.normal), (true, .normal), (false, .lowLatency)] {
+        FakeVT.reset(plan: { _, _, _, _ in .returnAfter(0.001) })
+        let enc = try! HEVCEncoder(width: 16, height: 16, fps: 60, bitrate: 1_000_000,
+                                   prioritizeSpeed: false, software: software, quiet: true, mode: mode)
+        let session = FakeVT.lastSession
+        let live = software || mode == .lowLatency
+        enc.setRateTarget(300_000)
+        waitFor { property(session, live ? kVTCompressionPropertyKey_AverageBitRate : kVTCompressionPropertyKey_ExpectedFrameRate) == (live ? 300_000 : 15) }
+        expect(property(session, kVTCompressionPropertyKey_AverageBitRate) == (live ? 300_000 : 1_000_000), "live bitrate only on capable encoders")
+        expect(property(session, kVTCompressionPropertyKey_ExpectedFrameRate) == (live ? 60 : 15), "ExpectedFrameRate follows admission")
+        if live {
+            let limit = FakeVT.lock.run { (FakeVT.propertyValues[session]?[kVTCompressionPropertyKey_DataRateLimits as String] as? [Int])?.first }
+            expect(limit == 37_500, "DataRateLimits follows live bitrate")
+        }
+        feed(enc, count: 30, from: 900_000, capture: capture)
+        Thread.sleep(forTimeInterval: 0.05)
+        let limited = FakeVT.callsOf(session).count
+        expect(live ? limited >= 27 : (6...9).contains(limited), "actual frame admission at selected fps: \(limited)")
+        enc.setRateTarget(nil)
+        waitFor { property(session, kVTCompressionPropertyKey_AverageBitRate) == 1_000_000 && property(session, kVTCompressionPropertyKey_ExpectedFrameRate) == 60 }
+        feed(enc, count: 30, from: 900_030, capture: capture)
+        Thread.sleep(forTimeInterval: 0.05)
+        expect(FakeVT.callsOf(session).count - limited >= 27, "full admission restored")
+        expect(property(session, kVTCompressionPropertyKey_AverageBitRate) == 1_000_000, "configured bitrate restored")
+        expect(FakeVT.lastSession == session, "rate control never creates a session")
+    }
+    FakeVT.reset(plan: { _, n, _, _ in .returnAfter(n <= 10 ? 0.009 : 0.030) })
+    let limited = makeEncoder()
+    let session = FakeVT.lastSession
+    limited.setRateTarget(300_000)
+    waitFor { property(session, kVTCompressionPropertyKey_ExpectedFrameRate) == 15 }
+    feed(limited, count: 190, from: 910_000, capture: capture)
+    Thread.sleep(forTimeInterval: 0.1)
+    expect(FakeVT.lastSession == session, "skipped captures do not trigger slow-state replacement")
+
+    // Static screen under lowered admission: newest dropped frame is flushed when the interval expires.
+    FakeVT.reset(plan: { _, _, _, _ in .returnAfter(0.001) })
+    let staticEnc = try! HEVCEncoder(width: 16, height: 16, fps: 60, bitrate: 1_000_000,
+                                     prioritizeSpeed: false, software: false, quiet: true, mode: .normal)
+    let staticSession = FakeVT.lastSession
+    staticEnc.setRateTarget(300_000)
+    waitFor { property(staticSession, kVTCompressionPropertyKey_ExpectedFrameRate) == 15 }
+    capture.sync { staticEnc.encode(makeFrame(seq: 920_001), pts: CMTime(value: 1, timescale: 60)) }
+    Thread.sleep(forTimeInterval: 0.01)
+    capture.sync { staticEnc.encode(makeFrame(seq: 920_002), pts: CMTime(value: 2, timescale: 60)) }
+    Thread.sleep(forTimeInterval: 0.01)
+    capture.sync { staticEnc.encode(makeFrame(seq: 920_003), pts: CMTime(value: 3, timescale: 60)) }
+    waitFor { FakeVT.callsOf(staticSession).count >= 1 }
+    expect(FakeVT.callsOf(staticSession).map(\.seq) == [920_001], "only admitted frame goes in immediately")
+    waitFor { FakeVT.callsOf(staticSession).count >= 2 }
+    expect(FakeVT.callsOf(staticSession).map(\.seq) == [920_001, 920_003],
+           "newest dropped frame encodes when admission interval expires: \(FakeVT.callsOf(staticSession).map(\.seq))")
+
+    // Dropped frames must not advance lastFrameAt, so keyframeCheck still fires on a still screen.
+    FakeVT.reset(plan: { _, _, _, _ in .returnAfter(0.001) })
+    let kfEnc = try! HEVCEncoder(width: 16, height: 16, fps: 60, bitrate: 1_000_000,
+                                 prioritizeSpeed: false, software: false, quiet: true, mode: .normal)
+    let kfSession = FakeVT.lastSession
+    kfEnc.setRateTarget(150_000)
+    waitFor { property(kfSession, kVTCompressionPropertyKey_ExpectedFrameRate) == 10 }
+    let t0 = CACurrentMediaTime()
+    capture.sync { kfEnc.encode(makeFrame(seq: 930_001), pts: CMTime(value: 1, timescale: 60)) }
+    sleepUntil(t0 + 0.015)
+    kfEnc.requestKeyframe()
+    sleepUntil(t0 + 0.035)
+    capture.sync { kfEnc.encode(makeFrame(seq: 930_002), pts: CMTime(value: 2, timescale: 60)) }
+    sleepUntil(t0 + 0.085)
+    let beforeTimer = FakeVT.callsOf(kfSession)
+    expect(beforeTimer.count == 2 && beforeTimer[1].forced && beforeTimer[1].seq == 930_002,
+           "keyframeCheck fires on schedule with newest frame despite dropped capture: \(beforeTimer.map { ($0.seq, $0.forced) })")
+    sleepUntil(t0 + 0.14)
+    expect(FakeVT.callsOf(kfSession).count == 2, "flushed recovery frame is not re-encoded by the admission timer")
+
+    // Retiring rate clears rate.fps gauge and makes later setRateTarget calls no-ops.
+    _ = Stats.shared.take()
+    FakeVT.reset(plan: { _, _, _, _ in .returnAfter(0.001) })
+    let retiredEnc = makeEncoder()
+    let retiredSession = FakeVT.lastSession
+    retiredEnc.setRateTarget(300_000)
+    waitFor { property(retiredSession, kVTCompressionPropertyKey_ExpectedFrameRate) == 15 }
+    retiredEnc.retireRate()
+    retiredEnc.setRateTarget(500_000)
+    Thread.sleep(forTimeInterval: 0.05)
+    expect(Stats.shared.take()["rate.fps"] == nil, "retireRate clears rate.fps and blocks later setRateTarget")
+
+    print(failures == 0 ? "PASS: \(checks) rate wiring checks" : "FAIL: \(failures) of \(checks) rate wiring checks")
+    exit(failures == 0 ? 0 : 1)
+}
+
 // E1: every kind of session (a stream's on the hardware, a probe's, the software encoder's) lets
 // one frame in at a time, and none prints anything when it is made.
 // E8 exercises the real optional LTR path with stand-in VT; no probe pixel buffers are needed.

@@ -23,6 +23,12 @@ package final class Stats {
     private let lock = NSLock()
     // Guarded by `lock`.
     private var counts: [String: Int] = [:]
+    private var gauges: [String: Int] = [:]
+
+    /// Optional live gauges. Nil removes the field, preserving non-QUIC stdout.
+    func gauge(_ key: String, _ value: Int?) {
+        lock.lock(); gauges[key] = value; lock.unlock()
+    }
     private var clients = 0
     private var windows = 0
     private var lowLatency = false
@@ -118,7 +124,7 @@ package final class Stats {
 
     private func tick() {
         lock.lock()
-        var snapshot = counts
+        var snapshot = gauges.merging(counts) { _, count in count }
         if lowLatency { snapshot["enc.mode"] = 1 }
         if quicCount > 0 { snapshot["quic.clients"] = quicCount }
         counts = [:]

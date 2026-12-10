@@ -48,7 +48,7 @@ public struct QUICVideoHeader: Equatable {
 public enum QUICVideoPacketizer {
     public static func parity(keyframe: Bool, firstBlockCount k: Int, loss: Double?) -> Int {
         let loss = loss ?? 0
-        if !keyframe { return loss > 2 ? 1 : 0 }
+        if !keyframe { return loss >= 1 ? 1 : 0 }
         return max(1, (k * (loss > 5 ? 30 : 20) + 99) / 100)
     }
     public static func unit(token: UInt32, ref: UInt32 = .max, messages: [Data]) -> Data {

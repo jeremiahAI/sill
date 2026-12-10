@@ -70,7 +70,9 @@ final class QUICSession {
                 // s1: inbound datagrams may have their own flow even after extract. No stream
                 // tag, no stream quota, and keep receiving from BOTH flows in that race.
                 if meta.usableDatagramFrameSize > 0 {
-                    if !self.datagramReady { self.datagram = c; self.datagramReady = true }
+                    if meta.usableDatagramFrameSize >= 1100, !self.datagramReady {
+                        self.datagram = c; self.datagramReady = true
+                    }
                     self.receiveDatagram(c)
                     return
                 }
@@ -92,8 +94,8 @@ final class QUICSession {
                     }
                 }
             case .failed, .cancelled:
-                // Only control (or the group) ends the session. Input EOF is allowed.
-                if self.control === c { self.cancel() }
+                // Losing reliable input can strand records held behind a missing sequence.
+                if self.control === c || self.input === c { self.cancel() }
                 else { self.datagramUnavailable(c) }
             default: break
             }
@@ -114,8 +116,11 @@ final class QUICSession {
             guard let self, let c, !self.ended else { return }
             if case .ready = state, !receiving {
                 receiving = true
-                self.datagram = c
-                self.datagramReady = true
+                if let meta = c.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
+                   meta.usableDatagramFrameSize >= 1100, !self.datagramReady {
+                    self.datagram = c
+                    self.datagramReady = true
+                }
                 self.receiveDatagram(c)
             }
             if case .failed = state { self.datagramUnavailable(c) }
@@ -125,10 +130,10 @@ final class QUICSession {
     }
 
     private func receiveDatagram(_ c: NWConnection) {
-        c.receiveMessage { [weak self, weak c] data, _, _, error in
+        c.receiveMessage { [weak self, weak c] data, _, isComplete, error in
             guard let self, let c, !self.ended else { return }
             if let data, data.count <= 1100, self.admitted { self.onDatagram?(data) }
-            if error == nil { self.receiveDatagram(c) }
+            if error == nil, !(data == nil && isComplete) { self.receiveDatagram(c) }
             else { self.datagramUnavailable(c) }
         }
     }
@@ -137,17 +142,18 @@ final class QUICSession {
     /// If the two s1 flows raced, retain the other ready one. Generation 2 drops/asks for a
     /// keyframe while unavailable; it never falls back to sending video on the reliable lane.
     private func datagramUnavailable(_ c: NWConnection) {
+        streams.removeAll { $0 === c }
         guard datagram === c else { return }
         datagram = streams.first { other in
             other !== c && other.state == .ready &&
-                ((other.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata)?.usableDatagramFrameSize ?? 0) > 0
+                ((other.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata)?.usableDatagramFrameSize ?? 0) >= 1100
         }
         datagramReady = datagram != nil
     }
 
-    /// Video waits at most a second inside Network.framework: QUIC's congestion window covers
+    /// Video expires after 500 ms inside Network.framework: QUIC's congestion window covers
     /// datagrams too, and without a bound they queue ahead of every stream (pings, input).
-    static let videoContext = NWConnection.ContentContext(identifier: "sill-video", expiration: 1000, priority: 0.1)
+    static let videoContext = NWConnection.ContentContext(identifier: "sill-video", expiration: 500, priority: 0.1)
 
     func sendDatagram(_ data: Data, completion: NWConnection.SendCompletion) {
         guard !ended, !closing, datagramReady, let datagram, data.count <= 1100 else { fail(completion); return }

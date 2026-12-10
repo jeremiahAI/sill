@@ -56,6 +56,15 @@ final class HEVCEncoder {
     let serial: Int
     private let fps: Int
     private let bitrate: Int
+    // Policy and VT properties belong to encodeQueue; admission settings and `rateRetired` belong to lock.
+    private var rateOutput: QUICRateOutput
+    private var rateTarget: Double?
+    private var admissionFPS: Int
+    private var lastRateAdmission: CFTimeInterval?
+    private var pendingRateFrame: (CVPixelBuffer, CMTime)?
+    private var rateTimer: DispatchSourceTimer?
+    private var rateTimerID = 0
+    private var rateRetired = false
     private let prioritizeSpeed: Bool
     /// The session frames go into. It changes only in `submit`, on `encodeQueue`, when a new one
     /// replaces it; read there and in `deinit`.
@@ -146,6 +155,8 @@ final class HEVCEncoder {
         self.quiet = quiet
         self.fps = fps
         self.bitrate = bitrate
+        self.rateOutput = QUICRateOutput(bitrate: bitrate, fps: fps, width: width, height: height)
+        self.admissionFPS = fps
         self.prioritizeSpeed = prioritizeSpeed
         self.fakeLTR = software && fakeLTR
         self.mode = software && !fakeLTR ? .normal : mode
@@ -228,13 +239,23 @@ final class HEVCEncoder {
     /// when it came back just now.
     @discardableResult
     func abandon() -> Bool {
-        lock.lock(); let inside = mailbox.giveUp(); lastFrame = nil; let spare = replacement; replacement = nil; lock.unlock()
+        lock.lock()
+        let inside = mailbox.giveUp()
+        rateRetired = true
+        lastFrame = nil
+        pendingRateFrame = nil
+        rateTimerID += 1
+        let timer = rateTimer; rateTimer = nil
+        let spare = replacement; replacement = nil
+        lock.unlock()
+        timer?.cancel()
         watchdog?.cancel()
         if let spare { Self.retire(spare) }
         return inside
     }
 
     deinit {
+        rateTimer?.cancel()
         watchdog?.cancel()
         if let spare = replacement { Self.retire(spare) }   // made for the slow state, never used
         guard let session else { return }
@@ -303,13 +324,15 @@ final class HEVCEncoder {
         else { lock.unlock(); return }   // normal mode again: nothing to refresh, no extra frame
         let now = CACurrentMediaTime()
         var admission: Admission?
+        var timerToCancel: DispatchSourceTimer?
         var lookAgainIn: CFTimeInterval?
         if now - lastFrameAt >= Self.stillAfter {
-            if let last = lastFrame { admission = admitLocked(last, pts: reencodePTS(), fromCapture: false, now: now) }
+            if let last = lastFrame { (admission, timerToCancel) = admitLocked(last, pts: reencodePTS(), fromCapture: false, now: now) }
         } else {
             lookAgainIn = lastFrameAt + Self.stillAfter + 0.01 - now
         }
         lock.unlock()
+        timerToCancel?.cancel()
         if let admission { count(admission) }
         // The watchdog's queue: never blocked by VideoToolbox, and this takes the lock only briefly.
         if let lookAgainIn { watchdogQueue.asyncAfter(deadline: .now() + lookAgainIn) { [weak self] in self?.keyframeCheck() } }
@@ -324,11 +347,13 @@ final class HEVCEncoder {
         lock.lock()
         let now = CACurrentMediaTime()
         var admission: Admission?
+        var timerToCancel: DispatchSourceTimer?
         if (mailbox.keyframeRequested || refreshRequested), !mailbox.dead, !mailbox.frameOnItsWay, now - lastFrameAt >= Self.stillAfter,
            let last = lastFrame {
-            admission = admitLocked(last, pts: reencodePTS(), fromCapture: false, now: now)
+            (admission, timerToCancel) = admitLocked(last, pts: reencodePTS(), fromCapture: false, now: now)
         }
         lock.unlock()
+        timerToCancel?.cancel()
         if let admission { count(admission) }
     }
 
@@ -336,20 +361,112 @@ final class HEVCEncoder {
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime) {
         lock.lock()
         let now = CACurrentMediaTime()
-        if !mailbox.dead { slowState?.captured(at: now) }
-        let admission = admitLocked(pixelBuffer, pts: pts, fromCapture: true, now: now)
+        let (admission, timerToCancel) = admitLocked(pixelBuffer, pts: pts, fromCapture: true, now: now)
         lock.unlock()
+        timerToCancel?.cancel()
         count(admission)
+    }
+
+    /// Network queue → encodeQueue. Changes the live session; never creates a replacement.
+    func setRateTarget(_ target: Double?) {
+        encodeQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let retired = self.rateRetired
+            self.lock.unlock()
+            guard !retired else { return }
+            self.rateTarget = target
+            self.applyRate(now: CACurrentMediaTime())
+        }
+    }
+
+    /// Stops further rate updates and clears the live `rate.fps` gauge. Serialized against
+    /// `applyRate` under `lock`, so an in-flight `encodeQueue` block cannot re-set the gauge
+    /// after teardown and this retired encoder cannot clear a successor's gauge.
+    func retireRate() {
+        lock.lock()
+        rateRetired = true
+        pendingRateFrame = nil
+        rateTimerID += 1
+        let timer = rateTimer; rateTimer = nil
+        if !quiet { Stats.shared.gauge("rate.fps", nil) }
+        lock.unlock()
+        timer?.cancel()
+    }
+
+    private func applyRate(now: CFTimeInterval, newSession: Bool = false) {
+        guard let session else { return }
+        lock.lock()
+        let retired = rateRetired
+        let follows = software || mode == .lowLatency
+        lock.unlock()
+        guard !retired else { return }
+        let oldBitrate = rateOutput.bitrate, oldFPS = rateOutput.fps
+        rateOutput.update(target: rateTarget, followsBitrate: follows, now: now)
+        if follows, newSession || oldBitrate != rateOutput.bitrate {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate,
+                                 value: rateOutput.bitrate as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits,
+                                 value: [rateOutput.bitrate / 8, 1] as CFArray)
+        }
+        if newSession || oldFPS != rateOutput.fps {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate,
+                                 value: rateOutput.fps as CFNumber)
+        }
+        var oldTimer: DispatchSourceTimer?
+        var flushAdmission: Admission?
+        lock.lock()
+        admissionFPS = rateOutput.fps
+        if admissionFPS >= fps { lastRateAdmission = nil }
+        if !quiet, !rateRetired {
+            Stats.shared.gauge("rate.fps", rateTarget == nil ? nil : rateOutput.fps)
+        }
+        if !rateRetired, !mailbox.dead, pendingRateFrame != nil {
+            let flushNow = CACurrentMediaTime()
+            let due: Bool
+            if admissionFPS >= fps {
+                due = true
+            } else if let lastRateAdmission {
+                due = flushNow - lastRateAdmission >= 1 / Double(admissionFPS) - 0.001
+            } else {
+                due = true
+            }
+            if due, let (pb, pts) = pendingRateFrame {
+                pendingRateFrame = nil
+                rateTimerID += 1
+                oldTimer = rateTimer; rateTimer = nil
+                lastRateAdmission = admissionFPS < fps ? flushNow : nil
+                flushAdmission = admitDirectLocked(pb, pts: pts, fromCapture: true, now: flushNow)
+            } else if admissionFPS < fps, let lastRateAdmission {
+                oldTimer = armRateTimerLocked(delay: max(0, lastRateAdmission + 1 / Double(admissionFPS) - flushNow))
+            }
+        }
+        lock.unlock()
+        oldTimer?.cancel()
+        if let flushAdmission { count(flushAdmission) }
     }
 
     private typealias Admission = EncoderMailbox<(CVPixelBuffer, CMTime)>.Admission
 
-    /// Under `lock`: a new frame goes in, waits in the mailbox, or is dropped. A frame let in is
-    /// queued on `encodeQueue` before the lock is released, so the queue's order is the order the
-    /// frames were let in, whichever thread let each in (the capture queue, the network queue, the
-    /// main actor, VideoToolbox's callback thread): `async` never waits, and the capture queue
-    /// still never waits on VideoToolbox.
-    private func admitLocked(_ pixelBuffer: CVPixelBuffer, pts: CMTime, fromCapture: Bool, now: CFTimeInterval) -> Admission {
+    /// Under `lock`: arms (or replaces) the one-shot encodeQueue timer that flushes `pendingRateFrame`
+    /// when the admission interval expires. Returns any previous timer to cancel outside `lock`.
+    private func armRateTimerLocked(delay: CFTimeInterval) -> DispatchSourceTimer? {
+        let old = rateTimer
+        rateTimerID += 1
+        let token = rateTimerID
+        let t = DispatchSource.makeTimerSource(queue: encodeQueue)
+        t.schedule(deadline: .now() + delay, repeating: .never, leeway: .milliseconds(1))
+        t.setEventHandler { [weak self] in self?.flushPendingRateFrame(timerID: token) }
+        t.resume()
+        rateTimer = t
+        return old
+    }
+
+    /// Under `lock`: hands an admitted frame to the mailbox and queues `submit` on `encodeQueue`
+    /// before `lock` is released.
+    private func admitDirectLocked(_ pixelBuffer: CVPixelBuffer, pts: CMTime, fromCapture: Bool, now: CFTimeInterval) -> Admission {
+        // Deliberately skipped captures are not evidence that the encoder is slow.
+        if fromCapture, !mailbox.dead { slowState?.captured(at: now) }
         let admission = mailbox.admit((pixelBuffer, pts), now: now)
         if admission != .dropped {
             lastFrame = pixelBuffer
@@ -359,6 +476,87 @@ final class HEVCEncoder {
         }
         if case .goesIn(let id) = admission { encodeQueue.async { [weak self] in self?.submit(pixelBuffer, pts: pts, id: id) } }
         return admission
+    }
+
+    /// Under `lock`: a new frame goes in, waits in the mailbox, or is dropped. A frame let in is
+    /// queued on `encodeQueue` before the lock is released, so the queue's order is the order the
+    /// frames were let in, whichever thread let each in (the capture queue, the network queue, the
+    /// main actor, VideoToolbox's callback thread): `async` never waits, and the capture queue
+    /// still never waits on VideoToolbox.
+    private func admitLocked(_ pixelBuffer: CVPixelBuffer, pts: CMTime, fromCapture: Bool, now: CFTimeInterval) -> (Admission, DispatchSourceTimer?) {
+        var timerToCancel: DispatchSourceTimer?
+        if !mailbox.dead, fromCapture, admissionFPS < fps {
+            // Retain the newest picture so still-window recovery encodes the latest view,
+            // without advancing `lastFrameAt` (keyframeCheck relies on it).
+            lastFrame = pixelBuffer
+            let interval = 1 / Double(admissionFPS)
+            if let lastRateAdmission, now - lastRateAdmission < interval - 0.001 {
+                pendingRateFrame = (pixelBuffer, pts)
+                if rateTimer == nil {
+                    timerToCancel = armRateTimerLocked(delay: max(0, lastRateAdmission + interval - now))
+                }
+                return (.dropped, timerToCancel)
+            }
+            lastRateAdmission = now
+            pendingRateFrame = nil
+            if rateTimer != nil {
+                rateTimerID += 1
+                timerToCancel = rateTimer
+                rateTimer = nil
+            }
+        } else if !fromCapture, let pending = pendingRateFrame, pending.0 === pixelBuffer {
+            // Still-window recovery is encoding this exact picture now; no need to flush it again.
+            pendingRateFrame = nil
+            if rateTimer != nil {
+                rateTimerID += 1
+                timerToCancel = rateTimer
+                rateTimer = nil
+            }
+        }
+        return (admitDirectLocked(pixelBuffer, pts: pts, fromCapture: fromCapture, now: now), timerToCancel)
+    }
+
+    /// encodeQueue: admission interval expired after a rate-dropped capture. Encodes the newest
+    /// dropped frame so a static screen never stays stuck on the previous picture.
+    private func flushPendingRateFrame(timerID: Int) {
+        var oldTimer: DispatchSourceTimer?
+        var admission: Admission?
+        lock.lock()
+        guard timerID == rateTimerID else { lock.unlock(); return }
+        let now = CACurrentMediaTime()
+        if mailbox.dead || rateRetired {
+            pendingRateFrame = nil
+            rateTimerID += 1
+            oldTimer = rateTimer; rateTimer = nil
+            lock.unlock()
+            oldTimer?.cancel()
+            return
+        }
+        guard let (pb, pts) = pendingRateFrame else {
+            rateTimerID += 1
+            oldTimer = rateTimer; rateTimer = nil
+            lock.unlock()
+            oldTimer?.cancel()
+            return
+        }
+        if admissionFPS < fps, let lastRateAdmission {
+            let interval = 1 / Double(admissionFPS)
+            let remaining = lastRateAdmission + interval - now
+            if remaining > 0.001 {
+                oldTimer = armRateTimerLocked(delay: remaining)
+                lock.unlock()
+                oldTimer?.cancel()
+                return
+            }
+        }
+        pendingRateFrame = nil
+        rateTimerID += 1
+        oldTimer = rateTimer; rateTimer = nil
+        lastRateAdmission = admissionFPS < fps ? now : nil
+        admission = admitDirectLocked(pb, pts: pts, fromCapture: true, now: now)
+        lock.unlock()
+        oldTimer?.cancel()
+        if let admission { count(admission) }
     }
 
     /// Under `lock`: a re-encode of the last frame is stamped just after the last timestamp handed
@@ -373,7 +571,7 @@ final class HEVCEncoder {
         switch admission {
         case .goesIn: break
         case .waits(let replaced): if replaced { bump("enc.mailboxDrop") }   // newer frame wins
-        case .dropped: bump("enc.deadDrop")
+        case .dropped: bump(isDead ? "enc.deadDrop" : "enc.rateDrop")
         }
     }
 
@@ -429,6 +627,7 @@ final class HEVCEncoder {
             VTCompressionSessionCompleteFrames(retired, untilPresentationTimeStamp: .invalid)
             Self.retire(retired)
         }
+        if retired != nil { applyRate(now: now, newSession: true) }
         switched?(true)
         if handOver.ptsFixed { bump("enc.ptsFixed") }
         // A new session starts with a keyframe anyway; forcing it keeps the retry below for it.
@@ -570,9 +769,18 @@ final class HEVCEncoder {
         lock.lock()
         let hung = mailbox.giveUpIfHung(now: CACurrentMediaTime(), after: Self.hangAfter)
         var spare: VTCompressionSession?
-        if hung { hungReported = true; lastFrame = nil; spare = replacement; replacement = nil }   // lastFrame: 8+ MB at Retina size, no longer needed
+        var timer: DispatchSourceTimer?
+        if hung {
+            hungReported = true
+            lastFrame = nil
+            pendingRateFrame = nil
+            rateTimerID += 1
+            timer = rateTimer; rateTimer = nil
+            spare = replacement; replacement = nil
+        }   // lastFrame: 8+ MB at Retina size, no longer needed
         lock.unlock()
         guard hung else { return }
+        timer?.cancel()
         if let spare { Self.retire(spare) }
         watchdog?.cancel()
         bump("enc.hung")

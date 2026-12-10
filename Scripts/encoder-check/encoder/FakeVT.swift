@@ -100,6 +100,7 @@ enum FakeVT {
     static var outputs: [Output] = []
     static var specifications: [Int: [String: Bool]] = [:]
     static var properties: [Int: [String]] = [:]
+    static var propertyValues: [Int: [String: Any]] = [:]
     /// The most frames each session held at once, by session number.
     static var maxHeld: [Int: Int] = [:]
     /// Sessions invalidated: when, and how many frames each still held then.
@@ -278,7 +279,10 @@ func VTCompressionSessionCreate(allocator: CFAllocator?, width: Int32, height: I
     return noErr
 }
 @discardableResult func VTSessionSetProperty(_ session: VTCompressionSession, key: CFString, value: CFTypeRef?) -> OSStatus {
-    FakeVT.lock.run { FakeVT.properties[session.index, default: []].append(key as String) }
+    FakeVT.lock.run {
+        FakeVT.properties[session.index, default: []].append(key as String)
+        FakeVT.propertyValues[session.index, default: [:]][key as String] = value
+    }
     return noErr
 }
 @discardableResult func VTCompressionSessionPrepareToEncodeFrames(_ session: VTCompressionSession) -> OSStatus { noErr }
@@ -316,6 +320,7 @@ final class Stats {
     private let lock = UnfairLock()
     private var counts: [String: Int] = [:]
     func bump(_ key: String) { lock.run { counts[key, default: 0] += 1 } }
+    func gauge(_ key: String, _ value: Int?) { lock.run { counts[key] = value } }
     func take() -> [String: Int] { lock.run { defer { counts = [:] }; return counts } }
 }
 

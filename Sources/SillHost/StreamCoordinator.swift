@@ -2757,6 +2757,9 @@ package final class StreamCoordinator {
         }
         releaseKeysOfDevicesThatLeft()
         injector.stopRepeating()            // nor does a held key repeat into the next source (KeyRepeat)
+        server.configureRate(bitrate: nil)
+        if let encoder { encoder.retireRate() }
+        else { Stats.shared.gauge("rate.fps", nil) }
         encoder = nil                  // deinit invalidates the VT session
         server.resetForNewStream()          // every client waits for the next parameter sets + keyframe
         lastParameterSets = nil             // and the new stream's first go out as a new frame (DisplayWake)
@@ -3312,6 +3315,7 @@ package final class StreamCoordinator {
             syntheticCapture.start(width: width, height: height, fps: fps)
         }
         encoder = enc
+        server.configureRate(bitrate: streamBitrate) { [weak enc] target in enc?.setRateTarget(target) }
         encoderAsked = asked
         placeholderStreams = picture == .placeholder
         active = source

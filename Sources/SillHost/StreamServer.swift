@@ -133,6 +133,8 @@ final class StreamServer {
         var quicEncoderEpoch: UUID?
         var quicRestart = true
         var videoLoss: Double?
+        var quicRate: QUICRate?
+        var rateRTT = 0.1
         var keyframesInFlight: [(seq: Int, bytes: Int)] = []
         var keyframeBytesInFlight = 0
         var keyframeSeq = 0
@@ -1318,8 +1320,23 @@ final class StreamServer {
         receiveLoop(client)
         quic?.onDatagram = { [weak self, weak client] data in
             guard let self, let client, client.transport.generation2,
-                  self.clients[ObjectIdentifier(client.connection)] === client,
-                  let datagram = QUICInputDatagram.parse(data) else { return }
+                  self.clients[ObjectIdentifier(client.connection)] === client else { return }
+            if data.first == 2 {
+                guard let report = QUICFeedback.parse(data) else { return }
+                self.ensureRate(client)
+                if client.quicRate?.report(report, now: ProcessInfo.processInfo.systemUptime, rtt: client.rateRTT) == true {
+                    client.lastHeardAt = Date().timeIntervalSince1970
+                    self.heard(ObjectIdentifier(client.connection))
+                    Stats.shared.bump("rate.reports")
+                    if let rate = client.quicRate {
+                        Stats.shared.add("rate.trendMs", Int(rate.reportTrendMaximum.rounded(.up)), maximum: true)
+                        if rate.signal == .overuse { Stats.shared.bump("rate.overuse") }
+                    }
+                    self.publishRate()
+                }
+                return
+            }
+            guard let datagram = QUICInputDatagram.parse(data) else { return }
             client.lastHeardAt = Date().timeIntervalSince1970
             self.heard(ObjectIdentifier(client.connection))
             switch datagram {
@@ -1604,7 +1621,43 @@ final class StreamServer {
         }
     }
 
+    private var rateCeiling: Int?
+    private var rateConsumer: ((Double?) -> Void)?
+
+    func configureRate(bitrate: Int?, consumer: ((Double?) -> Void)? = nil) {
+        queue.async { [self] in
+            rateCeiling = bitrate
+            rateConsumer = consumer
+            // Controllers live with their connection: a restart's new bitrate only moves the ceiling.
+            if let bitrate { for client in clients.values { client.quicRate?.setCeiling(Double(bitrate)) } }
+            publishRate()
+        }
+    }
+
+    private func ensureRate(_ client: Client) {
+        if client.transport.generation2, client.quicRate == nil, let rateCeiling {
+            client.quicRate = QUICRate(ceiling: Double(rateCeiling))
+        }
+    }
+
+    private func publishRate() {
+        let now = ProcessInfo.processInfo.systemUptime
+        for client in clients.values where client.transport.generation2 && !client.evicted {
+            ensureRate(client)
+            client.quicRate?.tick(now: now)
+        }
+        let rates = rateCeiling == nil ? [] : clients.values.filter { $0.transport.generation2 && !$0.evicted }.compactMap { $0.quicRate }
+        let lowest = rates.min { $0.target < $1.target }
+        Stats.shared.gauge("rate.targetKbps", lowest.map { Int($0.target / 1000) })
+        Stats.shared.gauge("rate.recvKbps", lowest.map { Int($0.received / 1000) })
+        Stats.shared.gauge("rate.trendMs", lowest == nil ? nil : 0)
+        Stats.shared.gauge("rate.overuse", lowest == nil ? nil : 0)
+        Stats.shared.gauge("rate.reports", lowest == nil ? nil : 0)
+        rateConsumer?(lowest?.target)
+    }
+
     private func sweep() {
+        publishRate()
         judgeEncoder()
         let now = Date().timeIntervalSince1970
         let uptime = ProcessInfo.processInfo.systemUptime
@@ -1748,6 +1801,7 @@ final class StreamServer {
     private func unregister(_ id: ObjectIdentifier) {
         guard let client = clients.removeValue(forKey: id) else { return }
         client.transport.quic?.cancel()
+        publishRate()
         heardLock.lock(); heardAt[id] = nil; inputAt[id] = nil; heardLock.unlock()
         pointerWatch?.clientLeft(id)
         print("Client left: \(client.connection.endpoint)")
@@ -1936,7 +1990,7 @@ final class StreamServer {
                 // EOF or a read error: the client closed (or was killed). Nothing else would notice
                 // while no frames are being sent, so cancel here; the state handler prints and forgets it.
                 if isComplete || error != nil {
-                    if stream == nil { client.transport.cancel() } else { reader.cancel() }
+                    client.transport.cancel()
                 }
                 return
             }
@@ -2035,6 +2089,7 @@ final class StreamServer {
                 let name = SafeText.label(stats.device)
                 client.device = name.isEmpty ? nil : name
                 client.worstFrameAgeSincePrint = max(client.worstFrameAgeSincePrint, stats.frameAgeMaxMs ?? -1)
+                if stats.rttMs > 0 { client.rateRTT = Double(stats.rttMs) / 1000 }
                 client.worstRttSincePrint = max(client.worstRttSincePrint, stats.rttMaxMs ?? -1)
                 // The device's own count, added without overflow (ClientStats.lateSince): two
                 // reports of Int.max within a line's 1.5 s trapped here and ended Sill.
@@ -2547,10 +2602,6 @@ final class StreamServer {
     ///   has had none since it was admitted or the stream changed (the first keyframe).
     /// Returns whether to ask for one now. On `queue`. No new Stats key: skipped frames count as
     /// net.waitKey, dropped ones as net.dropped, sent ones as net.sent.
-    /// Generation 2: video datagrams Network.framework has not yet sent, beyond the keyframes
-    /// still draining, before a frame is dropped (about one delta at the away quality).
-    static let datagramBacklogBudget = 32 * 1024
-
     private func paceRemote(_ client: Client, message: StreamMessage, data: Data, recovery: Bool) -> (ask: Bool, sent: Bool) {
         var ask = false
         client.backlogFloor = min(client.backlogFloor, client.pendingBytes)
@@ -2570,8 +2621,9 @@ final class StreamServer {
                 }
                 return (ask, false)
             }
-            let budget = client.transport.generation2 ? Self.datagramBacklogBudget : Self.remoteBacklogBudget
-            guard client.awaitingFirstKeyframe || client.pendingBytes <= budget,
+            // Generation 2: send completions don't measure Network.framework's queue (contract 6.5);
+            // the rate controller keeps it short instead.
+            guard client.awaitingFirstKeyframe || client.transport.generation2 || client.pendingBytes <= Self.remoteBacklogBudget,
                   !message.isKeyframe || lastParameterSets != nil else {
                 // A refresh uses exactly the keyframe's backlog budget, and is requested again
                 // while the client waits. New streams and other interruptions still need an IDR.
@@ -2587,9 +2639,7 @@ final class StreamServer {
         } else {
             let tooMuch: Bool
             if client.transport.generation2 {
-                // Datagrams share QUIC's congestion window with every stream and Network.framework
-                // queues what the window cannot take ahead of them: keep that queue short.
-                tooMuch = client.pendingBytes - client.keyframeBytesInFlight > Self.datagramBacklogBudget
+                tooMuch = false
             } else if !client.keyframesInFlight.isEmpty {
                 tooMuch = client.pendingBytes - client.keyframeBytesInFlight > Self.remoteHoldCap
             } else {
@@ -2726,7 +2776,11 @@ final class StreamServer {
                         frame: client.quicVideo.frame, keyframe: isKeyframe, loss: client.videoLoss,
                         sent: UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000)) else {
                     client.needsKeyframe = true; client.keyframeWanted = true; client.lostDelta = false
-                    onKeyframeNeeded?()
+                    if remoteKeyframeDue(now) {
+                        lastRemoteKeyframeRequest = now
+                        client.keyframeWanted = false
+                        onKeyframeNeeded?()
+                    }
                     return false
                 }
                 datagrams = packets
@@ -2802,27 +2856,40 @@ final class StreamServer {
         if let datagrams, let quic = client.transport.quic {
             var remaining = datagrams.count
             var failure: NWError?
-            let probeAt = DispatchTime.now().uptimeNanoseconds
-            Stats.shared.add("dbg.pendMaxKB", client.pendingBytes / 1024, maximum: true)
-            for packet in datagrams {
+            var firstSent: UInt32?
+            var lastSent: UInt32 = 0
+            for var packet in datagrams {
+                let sent = UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000)
+                // Stamp at handoff, after packetization/parity work, and remember these exact bits.
+                packet.replaceSubrange(16..<20, with: [UInt8(truncatingIfNeeded: sent >> 24),
+                    UInt8(truncatingIfNeeded: sent >> 16), UInt8(truncatingIfNeeded: sent >> 8), UInt8(truncatingIfNeeded: sent)])
+                if firstSent == nil { firstSent = sent }; lastSent = sent
+                let packetBytes = packet.count
                 quic.sendDatagram(packet, completion: .contentProcessed { [weak client] error in
-                    Stats.shared.add("dbg.dgLatMaxMs", Int((DispatchTime.now().uptimeNanoseconds - probeAt) / 1_000_000), maximum: true)
                     guard let client else { return }
-                    client.pendingBytes -= packet.count
+                    client.pendingBytes -= packetBytes
                     if remote, let seq = keyframeSeq,
                        let i = client.keyframesInFlight.firstIndex(where: { $0.seq == seq }) {
-                        client.keyframesInFlight[i].bytes -= packet.count
-                        client.keyframeBytesInFlight -= packet.count
+                        client.keyframesInFlight[i].bytes -= packetBytes
+                        client.keyframeBytesInFlight -= packetBytes
                     } else if !remote {
                         client.homePacing.bytesTaken(pendingBytes: client.pendingBytes)
-                        if isKeyframe { client.homePacing.keyframeBytesTaken(bytes: packet.count) }
+                        if isKeyframe { client.homePacing.keyframeBytesTaken(bytes: packetBytes) }
                     }
-                    client.takenThisSecond += packet.count
-                    if let error { Stats.shared.bump("dbg.dgErr"); failure = error; client.sendFailed = true }
+                    client.takenThisSecond += packetBytes
+                    if let error { failure = error; client.sendFailed = true }
                     else { client.lastProgressAt = Date().timeIntervalSince1970 }
                     remaining -= 1
                     if remaining == 0 { completed(failure) }
                 })
+            }
+            if let firstSent {
+                ensureRate(client)
+                let previousTarget = client.quicRate?.target
+                client.quicRate?.remember(epoch: client.quicVideo.epoch, frame: client.quicVideo.frame,
+                    first: firstSent, last: lastSent, packets: datagrams.count, now: ProcessInfo.processInfo.systemUptime)
+                // Active sends enforce the 1 s silence deadline without waiting for sweep alignment.
+                if client.quicRate?.target != previousTarget { publishRate() }
             }
         } else {
             client.transport.send(content: data, completion: .contentProcessed(completed))

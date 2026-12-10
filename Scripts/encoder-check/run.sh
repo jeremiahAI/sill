@@ -8,11 +8,12 @@
 #   encoder   the real HEVCEncoder.swift (with EncoderMailbox.swift, EncoderSlowState.swift and
 #             EncoderProbe.swift) against a stand-in VideoToolbox (encoder/FakeVT.swift), in real
 #             time: with a new session for the slow state on (all of it), then off (E7 alone)
+#   encoder-rate  Live bitrate, frame admission and restoration against stand-in VT (E9).
 #   slowstate EncoderSlowState (the real file): when a stream's session is replaced for the slow
 #             state, by hand at its edges and in streams in virtual time
 #             (Tests/checks/encoder-slowstate, which CI runs)
 #   mutants-slowstate   the same check against one-line mutants of EncoderSlowState: each must fail
-# usage: Scripts/encoder-check/run.sh [mailbox] [mutants] [probe] [encoder] [slowstate]
+# usage: Scripts/encoder-check/run.sh [mailbox] [mutants] [probe] [encoder] [encoder-rate] [slowstate]
 #        [mutants-slowstate]   (no argument: all)
 # The probe and encoder checks run in real time with tight timing bounds, so they stay here, out of
 # CI. They build under .build/encoder-check/, the other two under .build/checks/. Every binary is
@@ -50,20 +51,25 @@ probe)
   $OUT/probe-check || failed=1
   SILL_TEST_PROBE_HOLD=0.08 $OUT/probe-check hold || failed=1
   ;;
-encoder)
+encoder|encoder-rate)
   echo "== encoder check"
   # The real file, less the two imports FakeVT.swift stands in for; nothing else changes.
   src=$OUT/encoder-src; rm -rf $src; mkdir -p $src
   sed -e '/^import VideoToolbox$/d' -e '/^import StreamProtocol$/d' $ROOT/Sources/SillHost/HEVCEncoder.swift > $src/HEVCEncoder.swift
   swiftc -O -package-name sill -module-name EncoderCheck $src/HEVCEncoder.swift $ROOT/Sources/SillHost/EncoderMode.swift $ROOT/Sources/SillHost/RecoveryPolicy.swift $ROOT/Sources/SillHost/EncoderMailbox.swift \
-    $ROOT/Sources/SillHost/EncoderSlowState.swift \
+    $ROOT/Sources/SillHost/EncoderSlowState.swift $ROOT/Sources/SillHost/QUICRate.swift \
     $ROOT/Sources/SillHost/EncoderProbe.swift $ROOT/Scripts/encoder-check/encoder/FakeVT.swift \
     $ROOT/Scripts/encoder-check/encoder/main.swift -o $OUT/encoder-check || { failed=1; continue }
   encoder_free $OUT/encoder-check || { failed=1; continue }
   if nm -u $OUT/encoder-check | grep -q '_VT'; then echo "REFUSED: encoder-check imports a VideoToolbox symbol"; failed=1; continue; fi
+  if [[ $step == encoder-rate ]]; then
+    $OUT/encoder-check E9 || failed=1
+    continue
+  fi
   SILL_TEST_ENCODER_RECYCLE=1 $OUT/encoder-check || failed=1
   SILL_TEST_ENCODER_RECYCLE=0 $OUT/encoder-check E7 || failed=1
   $OUT/encoder-check E8 || failed=1
+  $OUT/encoder-check E9 || failed=1
   ;;
 slowstate)
   echo "== slow-state check"

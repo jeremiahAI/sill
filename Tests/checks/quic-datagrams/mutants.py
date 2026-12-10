@@ -25,7 +25,7 @@ mutants = [
     ('decode elimination', 'QUICReedSolomon.swift', 'add(rhs[col], times: c, to: &rhs[row])', 'add(rhs[col], times: 0, to: &rhs[row])'),
     ('missing packet placement', 'QUICReedSolomon.swift', 'result[i] = rhs[row]', 'result[i] = rhs[0]'),
     ('key threshold', 'QUICDatagrams.swift', 'loss > 5 ? 30 : 20', 'loss >= 5 ? 30 : 20'),
-    ('delta threshold', 'QUICDatagrams.swift', 'loss > 2 ? 1 : 0', 'loss >= 2 ? 1 : 0'),
+    ('delta threshold', 'QUICDatagrams.swift', 'loss >= 1 ? 1 : 0', 'loss > 1 ? 1 : 0'),
     ('round parity up', 'QUICDatagrams.swift', '+ 99) / 100', '+ 0) / 100'),
     ('default reference', 'QUICDatagrams.swift', 'd.appendBigEndian(ref)', 'd.appendBigEndian(UInt32(0))'),
     ('tail length', 'QUICDatagrams.swift', '(unit.count - 1) % p + 1', 'unit.count % p'),

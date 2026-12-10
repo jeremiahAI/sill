@@ -47,7 +47,7 @@ check(QUICReedSolomon.decode(k: 3, parity: 2, packets: [0: vector[0], 1: vector[
 for (k, loss, expected) in [(1, 0.0, 1), (6, 0.0, 2), (7, 6.0, 3), (3, 5.0, 1), (3, 5.01, 1), (10, 5.0, 2), (10, 5.01, 3), (100, 0.0, 20), (100, 6.0, 30)] {
     check(QUICVideoPacketizer.parity(keyframe: true, firstBlockCount: k, loss: loss) == expected, "parity percentage")
 }
-for (loss, expected) in [(0.0, 0), (2.0, 0), (2.01, 1), (99.0, 1)] {
+for (loss, expected) in [(0.0, 0), (0.99, 0), (1.0, 1), (2.0, 1), (99.0, 1)] {
     check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 100, loss: loss) == expected, "delta threshold")
 }
 check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 10, loss: nil) == 0, "nil delta loss")
@@ -183,6 +183,20 @@ for d in [Data(), Data([5, 0, 0, 0, 1, 0]), Data([5, 0, 0, 0, 1, 4]), Data([5, 0
 if case .move(let seq, let after, let m) = QUICInputDatagram.parse(move(7, after: 3)) {
     check(seq == 7 && after == 3 && m.kind == .input, "move fields")
 } else { check(false, "move parse") }
+// Unmatched timing records used to accumulate forever when copies were lost.
+var arrivalBound = QUICInputSequencer()
+for seq in UInt32(1)...10_000 {
+    _ = try arrivalBound.receive(seq: seq, message: event(seq), source: .stream, now: Double(seq))
+}
+let timingRecords = Mirror(reflecting: arrivalBound).children.first { $0.label == "arrivals" }!
+check(Mirror(reflecting: timingRecords.value).children.count <= 1025, "unmatched arrival history arrivalBound")
+_ = arrivalBound.takeCounters()
+let late = try arrivalBound.receive(seq: 1, message: event(1), source: .copy, now: 10_001)
+check(late.isEmpty && arrivalBound.next == 10_001, "evicted timing record remains a duplicate")
+check(arrivalBound.takeCounters().maxGapMilliseconds == 0, "evicted timing not recreated")
+_ = try arrivalBound.receive(seq: 10_000, message: event(10_000), source: .copy, now: 10_001)
+check(arrivalBound.takeCounters().maxGapMilliseconds == 1000, "recent unmatched timing still measured")
+
 var sequencer = QUICInputSequencer(), applied: [UInt32] = [], arrivalTime = 0.0
 func receive(_ seq: UInt32, source: QUICInputSequencer.Source) {
     arrivalTime += 0.001
@@ -194,7 +208,7 @@ func receive(_ seq: UInt32, source: QUICInputSequencer.Source) {
         }
     } catch { check(false, "unexpected sequencer error") }
 }
-// Random bounded arrival windows stay below the protocol's intentional 256-record hold bound.
+// Random bounded arrival windows stay below the protocol's intentional hold bound.
 // All three modes: stream only, copy only (including predecessors), both, random duplicates.
 for base in stride(from: 1, through: 10_000, by: 80) {
     var arrivals: [(UInt32, Bool)] = []
@@ -233,10 +247,10 @@ check(counts.held == 1 && counts.copyFirst == 1 && counts.dupDropped == 3 && cou
 check(abs(counts.maxGapMilliseconds - 50) < 0.001, "first arrival on each carrier, interval maximum")
 check(q.counters.held == 0 && q.counters.maxGapMilliseconds == 0, "counter drain")
 var bounded = QUICInputSequencer()
-for n in 2...257 { _ = try! bounded.receive(seq: UInt32(n), message: event(UInt32(n)), source: .copy, now: 0) }
-do { _ = try bounded.receive(seq: 258, message: event(258), source: .copy, now: 0); check(false, "hold overflow throws") }
+for n in 2...(QUICInputSequencer.holdLimit + 1) { _ = try! bounded.receive(seq: UInt32(n), message: event(UInt32(n)), source: .copy, now: 0) }
+do { _ = try bounded.receive(seq: UInt32(QUICInputSequencer.holdLimit + 2), message: event(258), source: .copy, now: 0); check(false, "hold overflow throws") }
 catch { check(true, "hold overflow throws") }
-check(try! bounded.receive(seq: 1, message: event(1), source: .stream, now: 0).count == 257, "256 held drain")
+check(try! bounded.receive(seq: 1, message: event(1), source: .stream, now: 0).count == QUICInputSequencer.holdLimit + 1, "full hold drains")
 do { _ = try bounded.receive(seq: 0, message: event(0), source: .stream, now: 0); check(false, "zero sequence") }
 catch { check(true, "zero sequence") }
 var clock = QUICVideoClock()
