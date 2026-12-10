@@ -198,14 +198,17 @@ public struct ClientStats: Codable, Hashable {
     public var audioBehindMs: Int?
     /// The sound's packets of that second that came too late to play. Nil as `audioBehindMs`.
     public var audioLate: Int?
+    /// Generation 2: percent of expected video data packets missing before parity.
+    public var videoLoss: Double?
 
     public init(fps: Int, frameAgeMs: Int, rttMs: Int, device: String,
                 frameAgeMaxMs: Int? = nil, rttMaxMs: Int? = nil, audioBehindMs: Int? = nil, audioLate: Int? = nil,
-                recording: Bool? = nil) {
+                recording: Bool? = nil, videoLoss: Double? = nil) {
         self.fps = fps; self.frameAgeMs = frameAgeMs; self.rttMs = rttMs; self.device = device
         self.frameAgeMaxMs = frameAgeMaxMs; self.rttMaxMs = rttMaxMs
         self.audioBehindMs = audioBehindMs; self.audioLate = audioLate
         self.recording = recording
+        self.videoLoss = videoLoss
     }
 
     /// A host's count of the sound's late packets since its last stats line (StreamServer), with one

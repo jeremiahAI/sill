@@ -104,9 +104,9 @@ MUTANTS = [
      "        self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight; self.scale = scale; self.phone = nil\n"),
     # Recording the stream (#284): ClientStats' `recording` and the window list's `recordings`.
     ("recording never kept", "Viewport.swift", "        self.recording = recording\n", "        self.recording = nil\n"),
-    ("recording true by default", "Viewport.swift", "                recording: Bool? = nil) {", "                recording: Bool? = true) {"),
-    ("recording false by default (a device not recording sends no key)", "Viewport.swift", "                recording: Bool? = nil) {",
-     "                recording: Bool? = false) {"),
+    ("recording true by default", "Viewport.swift", "                recording: Bool? = nil, videoLoss: Double? = nil) {", "                recording: Bool? = true, videoLoss: Double? = nil) {"),
+    ("recording false by default (a device not recording sends no key)", "Viewport.swift", "                recording: Bool? = nil, videoLoss: Double? = nil) {",
+     "                recording: Bool? = false, videoLoss: Double? = nil) {"),
     ("recordings not on the wire", "Switcher.swift", "    public var recordings: Int?\n", "    public var recordings: Int? { get { nil } set {} }\n"),
     ("kind 34 as 36", "StreamMessage.swift", "case fileChunk = 34", "case fileChunk = 36"),
     ("FileChunk offset read at wrong byte", "Files.swift", "let offset = d.readBigEndian(UInt64.self, at: 14 + n)", "let offset = d.readBigEndian(UInt64.self, at: 6 + n)"),

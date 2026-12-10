@@ -126,6 +126,13 @@ final class StreamServer {
         /// first (a pick, a rotation, a settings change), or the next one on a link that takes a
         /// keyframe longer than the time between two.
         var pendingBytes = 0
+        // Generation 2 only, all confined to the network queue beside step 1's state.
+        var quicInput = QUICInputSequencer()
+        var quicInputReadings: [UInt32: LockPolicy.Reading] = [:]
+        var quicVideo = QUICVideoClock()
+        var quicEncoderEpoch: UUID?
+        var quicRestart = true
+        var videoLoss: Double?
         var keyframesInFlight: [(seq: Int, bytes: Int)] = []
         var keyframeBytesInFlight = 0
         var keyframeSeq = 0
@@ -306,14 +313,14 @@ final class StreamServer {
     }
 
     private func wantsRefresh(_ client: Client) -> Bool {
-        RecoveryPolicy.wantsRefresh(lowLatency: lowLatency, lostDelta: client.lostDelta,
+        !client.transport.generation2 && RecoveryPolicy.wantsRefresh(lowLatency: lowLatency, lostDelta: client.lostDelta,
                                     awaitingFirstKeyframe: client.awaitingFirstKeyframe)
     }
 
     /// The entry keyframe will come from the replacement. Do not ask the retiring normal
     /// session for another recovery keyframe while that session is being built.
     private func awaitingLowLatency(_ client: Client) -> Bool {
-        client.lostDelta && !lowLatency && encoderMode?.mode == .lowLatency
+        !client.transport.generation2 && client.lostDelta && !lowLatency && encoderMode?.mode == .lowLatency
     }
 
     /// Requests across clients share one clock; a real keyframe request takes priority separately.
@@ -1246,6 +1253,14 @@ final class StreamServer {
     func serve(_ connection: NWConnection, route: ClientRoute, hello: Hello?, quic: QUICSession? = nil, admitted: () -> Void = {}) {
         let client = Client(connection, quic: quic)
         client.route = route
+        client.transport.generation = QUICGeneration.negotiated(device: hello?.quic)
+        if quic != nil, client.transport.generation >= 2, lastParameterSets != nil {
+            // Joining a running encoder starts this connection's epoch at 1. Its next ordinary
+            // keyframe repeats the current PS and must not look like another stream restart.
+            _ = client.quicVideo.restart()
+            client.quicRestart = false
+            client.quicEncoderEpoch = encoderEpoch
+        }
         client.transport.windowListOffer = { [weak self] in
             guard let self else { return false }
             return route.isRemote ? self.remoteQUICPort != nil : self.quicPort != nil
@@ -1301,6 +1316,24 @@ final class StreamServer {
         }
         guard register(client) else { return }
         receiveLoop(client)
+        quic?.onDatagram = { [weak self, weak client] data in
+            guard let self, let client, client.transport.generation2,
+                  self.clients[ObjectIdentifier(client.connection)] === client,
+                  let datagram = QUICInputDatagram.parse(data) else { return }
+            client.lastHeardAt = Date().timeIntervalSince1970
+            self.heard(ObjectIdentifier(client.connection))
+            switch datagram {
+            case .copy(let records):
+                for record in records {
+                    guard self.sequenceInput(record.message, seq: record.seq, source: .copy, client: client) else { return }
+                }
+            case .move(let moveSeq, let after, let message):
+                if client.quicInput.move(moveSeq: moveSeq, after: after) {
+                    self.deliverMessage(message, client: client, resume: {})
+                }
+                self.countQUICInput(client)
+            }
+        }
         quic?.admit { [weak self, weak client] stream in
             guard let self, let client else { return }
             self.receiveLoop(client, stream: stream)
@@ -1738,6 +1771,7 @@ final class StreamServer {
                 client.needsKeyframe = true
                 client.awaitingFirstKeyframe = true
                 client.lostDelta = false
+                client.quicRestart = true
             }
         }
     }
@@ -1894,15 +1928,22 @@ final class StreamServer {
     private func receiveLoop(_ client: Client, stream: NWConnection? = nil) {
         let c = client.connection
         let reader = stream ?? c
-        reader.receive(minimumIncompleteLength: StreamMessage.headerLength, maximumLength: StreamMessage.headerLength) { [weak self] data, _, isComplete, error in
+        let sequenced = stream != nil && client.transport.generation >= 2
+        let headerSize = StreamMessage.headerLength + (sequenced ? 4 : 0)
+        reader.receive(minimumIncompleteLength: headerSize, maximumLength: headerSize) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            guard let data, let header = StreamMessage.parseHeader(data) else {
+            guard let data, data.count == headerSize, let header = StreamMessage.parseHeader(Data(data.dropFirst(sequenced ? 4 : 0))) else {
                 // EOF or a read error: the client closed (or was killed). Nothing else would notice
                 // while no frames are being sent, so cancel here; the state handler prints and forgets it.
                 if isComplete || error != nil {
                     if stream == nil { client.transport.cancel() } else { reader.cancel() }
                 }
                 return
+            }
+            let seq = sequenced ? data.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } : 0
+            if stream == nil, client.transport.generation2,
+               QUICChannel.route(kind: header.kind.rawValue, direction: .deviceToHost) == .input {
+                client.transport.cancel(); return
             }
             // Reject an input lane's disallowed kind before requesting a single payload byte.
             if stream != nil, QUICChannel.route(kind: header.kind.rawValue, direction: .deviceToHost) != .input {
@@ -1922,113 +1963,160 @@ final class StreamServer {
                 return
             }
             let deliver = { (payload: Data) in
-                // The lock's reading as this message arrived (LockPolicy): the coordinator judges it by the
-                // more restrictive of this and the reading when it handles it.
-                let arrived = self.lockGate.reading
-                if client.revoked {
-                    // The Mac no longer serves it (`closeSessions`): until its connection closes, only a
-                    // key's or a button's up goes on, which the coordinator posts only if it lets go of
-                    // something this device holds down (RevokedInput), and an Apple Pencil's up, cancel or
-                    // leave, which it posts only while that device's pen has its tip down or is in range
-                    // (PenTablet.stillGoes). No pong, no stats line, no pointer handed to it; the rest of
-                    // its input is counted (`in.revoked`).
-                    if header.kind == .input, let event = Wire.decode(InputEvent.self, from: payload), RevokedInput.mayLetGo(event) {
-                        self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived)
-                    } else if header.kind == .pen, let pen = Wire.decode(PenInput.self, from: payload)?.checked(),
-                              PenTablet.mayLetGo(pen) {
-                        self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived)
-                    } else if header.kind == .input || header.kind == .gesture || header.kind == .pen {
-                        Stats.shared.bump("in.revoked")
-                    }
+                let message = StreamMessage(kind: header.kind, timestamp: header.timestamp,
+                                            isKeyframe: header.isKeyframe, payload: payload)
+                if sequenced {
+                    guard self.sequenceInput(message, seq: seq, source: .stream, client: client) else { return }
                     self.receiveLoop(client, stream: stream)
-                    return
-                }
-                // An Apple Pencil's message (kind 45) is input as kind 8 is: the ticks, the count
-                // kind 26's `seen` carries (the device counts both, SessionLink) and the pointer.
-                if header.kind == .input || header.kind == .pen {
-                    self.lastInputAt = Date().timeIntervalSince1970
-                    self.inputHeard(ObjectIdentifier(c))
-                    if self.tickTimer == nil { self.updateTicking() }
-                    // This device moves the Mac's pointer now. The count and the controller change
-                    // in the same queue turn as every sample, so no kind 26 carries the new count
-                    // with the old controller (docs/pointer-visibility-plan.md §3.3).
-                    client.inputsRead += 1
-                    let moves = header.kind == .pen ? PenTablet.movesPointer(payload: payload)
-                                                    : PointerControl.movesPointer(payload: payload)
-                    self.pointerWatch?.inputArrived(from: ObjectIdentifier(c), movesPointer: moves)
-                }
-                if header.kind == .ping {
-                    // Echo straight back from the network queue: the round trip should measure the
-                    // network and nothing else.
-                    self.send(StreamMessage(kind: .pong, timestamp: header.timestamp, isKeyframe: false, payload: payload).serialized(), to: client)
-                } else if header.kind == .clientStats {
-                    // What the device sees, printed here so the latency number is in the Mac's log.
-                    // The client reports every second; every other report (~2 s) is enough. The gate
-                    // is 1.5 s, not 2, so arrival jitter on a 1 s cadence cannot stretch it to 3 s.
-                    // A skipped report's maxima still reach the next line.
-                    // Every report goes to `onClientStats` (the app's menu shows it live).
-                    if let stats = Wire.decode(ClientStats.self, from: payload) {
-                        // The device names itself: one clean line of at most 64 characters, never
-                        // its raw text (a newline would forge a log line).
-                        let name = SafeText.label(stats.device)
-                        client.device = name.isEmpty ? nil : name
-                        client.worstFrameAgeSincePrint = max(client.worstFrameAgeSincePrint, stats.frameAgeMaxMs ?? -1)
-                        client.worstRttSincePrint = max(client.worstRttSincePrint, stats.rttMaxMs ?? -1)
-                        // The device's own count, added without overflow (ClientStats.lateSince): two
-                        // reports of Int.max within a line's 1.5 s trapped here and ended Sill.
-                        client.audioLateSincePrint = ClientStats.lateSince(client.audioLateSincePrint, adding: stats.audioLate)
-                        let now = CFAbsoluteTimeGetCurrent()
-                        if now - client.lastStatsPrint >= 1.5 {
-                            client.lastStatsPrint = now
-                            let age = Self.medianAndWorst(stats.frameAgeMs, worst: stats.frameAgeMaxMs.map { _ in client.worstFrameAgeSincePrint })
-                            let rtt = Self.medianAndWorst(stats.rttMs, worst: stats.rttMaxMs.map { _ in client.worstRttSincePrint })
-                            // The Mac's sound, from a device that plays it: how far it trailed the picture
-                            // that second, and the packets too late to play since the line before
-                            // (docs/audio-plan.md §4.10).
-                            var sound = ""
-                            if let behind = stats.audioBehindMs, behind >= 0 {
-                                sound = ", sound \(behind) ms behind" + (client.audioLateSincePrint > 0 ? ", \(client.audioLateSincePrint) late" : "")
-                            }
-                            client.audioLateSincePrint = 0
-                            print("client \(client.device ?? "\(c.endpoint)"): \(stats.fps) fps, frame age \(age), rtt \(rtt)\(sound)")
-                            client.worstFrameAgeSincePrint = -1
-                            client.worstRttSincePrint = -1
-                        }
-                        self.onClientStats?(c, stats)
-                    }
-                } else if header.kind == .hello {
-                    // The device's hello: the first of this connection counts, a second is skipped
-                    // without a line. Never a refusal here (see `took`).
-                    if !client.helloSeen {
-                        client.helloSeen = true
-                        if let hello = Wire.decode(Hello.self, from: payload) { self.took(hello, from: client) }
-                    }
-                } else if header.kind == .pairingWanted && client.route.isRemote {
-                    // "Show your pairing code" comes only from a device near the Mac: ignored here.
-                } else if header.kind == .keyframeRequest {
-                    if self.lowLatency {
-                        // Decoder interruption needs parameter sets/a real keyframe, even if a
-                        // pacing refresh is already on its way. Never acknowledge deltas it skips.
-                        client.needsKeyframe = true
-                        client.lostDelta = false
-                        client.keyframeWanted = true
-                    }
-                    self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp,
-                                                  isKeyframe: header.isKeyframe, payload: payload), c, arrived)
-                } else if header.kind == .fileChunk || header.kind == .fileTransfer, let onFile = self.onFileMessage {
-                    // Files (FileHub): off this queue at once; the loop reads on unless too much of them waits.
-                    let size = payload.count
-                    client.filesQueued += size
-                    onFile(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload),
-                           c, arrived) { self.fileHandled(client, size) }
-                    if client.filesQueued > Self.fileBacklog { client.readPaused = true; return }
                 } else {
-                    self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived)
+                    self.deliverMessage(message, client: client) { self.receiveLoop(client, stream: stream) }
                 }
-                self.receiveLoop(client, stream: stream)
             }
             if header.payloadLength == 0 { deliver(Data()); return }
             self.readPayload(client, stream: stream, length: header.payloadLength, into: nil, deliver: deliver)
+        }
+    }
+
+    /// The step-1 delivery path, shared by TCP, QUIC streams and sequenced datagrams.
+    private func deliverMessage(_ header: StreamMessage, client: Client, reading: LockPolicy.Reading? = nil, resume: () -> Void) {
+        let c = client.connection
+        let payload = header.payload
+        // The lock's reading as this message arrived (LockPolicy): the coordinator judges it by the
+        // more restrictive of this and the reading when it handles it.
+        let arrived = reading.map { max($0, self.lockGate.reading) } ?? self.lockGate.reading
+        if client.revoked {
+            // The Mac no longer serves it (`closeSessions`): until its connection closes, only a
+            // key's or a button's up goes on, which the coordinator posts only if it lets go of
+            // something this device holds down (RevokedInput), and an Apple Pencil's up, cancel or
+            // leave, which it posts only while that device's pen has its tip down or is in range
+            // (PenTablet.stillGoes). No pong, no stats line, no pointer handed to it; the rest of
+            // its input is counted (`in.revoked`).
+            if header.kind == .input, let event = Wire.decode(InputEvent.self, from: payload), RevokedInput.mayLetGo(event) {
+                self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived)
+            } else if header.kind == .pen, let pen = Wire.decode(PenInput.self, from: payload)?.checked(),
+                      PenTablet.mayLetGo(pen) {
+                self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived)
+            } else if header.kind == .input || header.kind == .gesture || header.kind == .pen {
+                Stats.shared.bump("in.revoked")
+            }
+            resume()
+            return
+        }
+        // An Apple Pencil's message (kind 45) is input as kind 8 is: the ticks, the count
+        // kind 26's `seen` carries (the device counts both, SessionLink) and the pointer.
+        if header.kind == .input || header.kind == .pen {
+            self.lastInputAt = Date().timeIntervalSince1970
+            self.inputHeard(ObjectIdentifier(c))
+            if self.tickTimer == nil { self.updateTicking() }
+            // This device moves the Mac's pointer now. The count and the controller change
+            // in the same queue turn as every sample, so no kind 26 carries the new count
+            // with the old controller (docs/pointer-visibility-plan.md §3.3).
+            client.inputsRead += 1
+            let moves = header.kind == .pen ? PenTablet.movesPointer(payload: payload)
+                                            : PointerControl.movesPointer(payload: payload)
+            self.pointerWatch?.inputArrived(from: ObjectIdentifier(c), movesPointer: moves)
+        }
+        if header.kind == .ping {
+            // Echo straight back from the network queue: the round trip should measure the
+            // network and nothing else.
+            self.send(StreamMessage(kind: .pong, timestamp: header.timestamp, isKeyframe: false, payload: payload).serialized(), to: client)
+        } else if header.kind == .clientStats {
+            // What the device sees, printed here so the latency number is in the Mac's log.
+            // The client reports every second; every other report (~2 s) is enough. The gate
+            // is 1.5 s, not 2, so arrival jitter on a 1 s cadence cannot stretch it to 3 s.
+            // A skipped report's maxima still reach the next line.
+            // Every report goes to `onClientStats` (the app's menu shows it live).
+            if let stats = Wire.decode(ClientStats.self, from: payload) {
+                if client.transport.generation2, let loss = stats.videoLoss, loss.isFinite, (0...100).contains(loss) {
+                    client.videoLoss = loss
+                }
+                // The device names itself: one clean line of at most 64 characters, never
+                // its raw text (a newline would forge a log line).
+                let name = SafeText.label(stats.device)
+                client.device = name.isEmpty ? nil : name
+                client.worstFrameAgeSincePrint = max(client.worstFrameAgeSincePrint, stats.frameAgeMaxMs ?? -1)
+                client.worstRttSincePrint = max(client.worstRttSincePrint, stats.rttMaxMs ?? -1)
+                // The device's own count, added without overflow (ClientStats.lateSince): two
+                // reports of Int.max within a line's 1.5 s trapped here and ended Sill.
+                client.audioLateSincePrint = ClientStats.lateSince(client.audioLateSincePrint, adding: stats.audioLate)
+                let now = CFAbsoluteTimeGetCurrent()
+                if now - client.lastStatsPrint >= 1.5 {
+                    client.lastStatsPrint = now
+                    let age = Self.medianAndWorst(stats.frameAgeMs, worst: stats.frameAgeMaxMs.map { _ in client.worstFrameAgeSincePrint })
+                    let rtt = Self.medianAndWorst(stats.rttMs, worst: stats.rttMaxMs.map { _ in client.worstRttSincePrint })
+                    // The Mac's sound, from a device that plays it: how far it trailed the picture
+                    // that second, and the packets too late to play since the line before
+                    // (docs/audio-plan.md §4.10).
+                    var sound = ""
+                    if let behind = stats.audioBehindMs, behind >= 0 {
+                        sound = ", sound \(behind) ms behind" + (client.audioLateSincePrint > 0 ? ", \(client.audioLateSincePrint) late" : "")
+                    }
+                    client.audioLateSincePrint = 0
+                    print("client \(client.device ?? "\(c.endpoint)"): \(stats.fps) fps, frame age \(age), rtt \(rtt)\(sound)")
+                    client.worstFrameAgeSincePrint = -1
+                    client.worstRttSincePrint = -1
+                }
+                self.onClientStats?(c, stats)
+            }
+        } else if header.kind == .hello {
+            // The device's hello: the first of this connection counts, a second is skipped
+            // without a line. Never a refusal here (see `took`).
+            if !client.helloSeen {
+                client.helloSeen = true
+                if let hello = Wire.decode(Hello.self, from: payload) { self.took(hello, from: client) }
+            }
+        } else if header.kind == .pairingWanted && client.route.isRemote {
+            // "Show your pairing code" comes only from a device near the Mac: ignored here.
+        } else if header.kind == .keyframeRequest {
+            if self.lowLatency {
+                // Decoder interruption needs parameter sets/a real keyframe, even if a
+                // pacing refresh is already on its way. Never acknowledge deltas it skips.
+                client.needsKeyframe = true
+                client.lostDelta = false
+                client.keyframeWanted = true
+            }
+            self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp,
+                                          isKeyframe: header.isKeyframe, payload: payload), c, arrived)
+        } else if header.kind == .fileChunk || header.kind == .fileTransfer, let onFile = self.onFileMessage {
+            // Files (FileHub): off this queue at once; the loop reads on unless too much of them waits.
+            let size = payload.count
+            client.filesQueued += size
+            onFile(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload),
+                   c, arrived) { self.fileHandled(client, size) }
+            if client.filesQueued > Self.fileBacklog { client.readPaused = true; return }
+        } else {
+            self.onMessage?(StreamMessage(kind: header.kind, timestamp: header.timestamp, isKeyframe: header.isKeyframe, payload: payload), c, arrived)
+        }
+        resume()
+    }
+
+    private func countQUICInput(_ client: Client) {
+        let c = client.quicInput.takeCounters()
+        for (key, value) in [("in.dupDropped", c.dupDropped), ("in.copyFirst", c.copyFirst),
+                             ("in.held", c.held), ("in.moveDropped", c.moveDropped), ("in.misorder", c.misorder)] {
+            Stats.shared.add(key, value)
+        }
+        Stats.shared.add("in.gapMs", Int(c.maxGapMilliseconds.rounded(.up)), maximum: true)
+    }
+
+    @discardableResult
+    private func sequenceInput(_ message: StreamMessage, seq: UInt32, source: QUICInputSequencer.Source, client: Client) -> Bool {
+        do {
+            if UInt64(seq) >= client.quicInput.next, client.quicInputReadings[seq] == nil {
+                client.quicInputReadings[seq] = lockGate.reading
+            }
+            let records = try client.quicInput.receive(seq: seq, message: message, source: source,
+                                                      now: ProcessInfo.processInfo.systemUptime)
+            for record in records {
+                deliverMessage(record.message, client: client,
+                               reading: client.quicInputReadings.removeValue(forKey: record.seq), resume: {})
+            }
+            countQUICInput(client)
+            return true
+        } catch {
+            client.endedByMac = .cutOff
+            client.transport.cancel()
+            return false
         }
     }
 
@@ -2104,7 +2192,25 @@ final class StreamServer {
                    recovery: RecoveryPolicy.Frame? = nil, acknowledge: ((Int64) -> Void)? = nil) {
         let data = message.serialized()
         queue.async { [self] in
-            if lockGate.withholds(message.kind, picture: picture) { withheld(message.kind, for: nil); return }
+            for client in clients.values where client.transport.generation >= 2 && client.transport.quic != nil {
+                if message.kind == .parameterSets {
+                    // The encoder repeats PS on EVERY keyframe. Only a new encoder/source or
+                    // changed format starts an epoch, including a restart with identical PS.
+                    if client.quicRestart || (recovery != nil && client.quicEncoderEpoch != recovery?.epoch)
+                        || lastParameterSets.map({ Data($0.dropFirst(StreamMessage.headerLength)) }) != message.payload {
+                        guard client.quicVideo.restart() else { client.transport.cancel(); continue }
+                    }
+                    client.quicRestart = false
+                    client.quicEncoderEpoch = recovery?.epoch
+                }
+                if message.kind == .frame, !client.quicVideo.encodedFrame() { client.transport.cancel() }
+            }
+            if lockGate.withholds(message.kind, picture: picture) {
+                if message.kind == .frame {
+                    Stats.shared.add("quic.videoDropped", clients.values.filter { $0.transport.generation2 }.count)
+                }
+                withheld(message.kind, for: nil); return
+            }
             if message.kind == .frame, let recovery {
                 let wasLowLatency = lowLatency
                 lowLatency = recovery.mode == .lowLatency
@@ -2144,7 +2250,13 @@ final class StreamServer {
             let audience = Set(clients.values.map { $0.transport.identity })
             var sent: Set<ObjectIdentifier> = []
             defer {
-                if let token = RecoveryPolicy.acknowledgedToken(recovery?.token, audience: audience, sent: sent) {
+                if message.kind == .frame {
+                    for c in clients.values where c.transport.generation2 && !sent.contains(c.transport.identity) {
+                        Stats.shared.bump("quic.videoDropped")
+                    }
+                }
+                if !clients.values.contains(where: { $0.transport.generation2 }),
+                   let token = RecoveryPolicy.acknowledgedToken(recovery?.token, audience: audience, sent: sent) {
                     acknowledge?(token)
                 }
                 if homeAsked {
@@ -2214,11 +2326,12 @@ final class StreamServer {
                         if sendParameterSets, let ps = lastParameterSets {
                             send(ps, to: client, now: now)
                         }
-                        Stats.shared.bump("net.sent")
-                        if recovery?.recovery == true { Stats.shared.bump("net.refresh") }
-                        client.sentThisSecond += 1
-                        send(data, to: client, isFrame: true, isKeyframe: message.isKeyframe, now: now)
-                        sent.insert(client.transport.identity)
+                        if send(data, to: client, isFrame: true, isKeyframe: message.isKeyframe, now: now) {
+                            Stats.shared.bump("net.sent")
+                            if recovery?.recovery == true { Stats.shared.bump("net.refresh") }
+                            client.sentThisSecond += 1
+                            sent.insert(client.transport.identity)
+                        }
                     }
                     continue
                 }
@@ -2438,7 +2551,7 @@ final class StreamServer {
         var ask = false
         client.backlogFloor = min(client.backlogFloor, client.pendingBytes)
         if client.needsKeyframe {
-            guard RecoveryPolicy.accepts(isKeyframe: message.isKeyframe, recovery: recovery, lowLatency: lowLatency,
+            guard RecoveryPolicy.accepts(isKeyframe: message.isKeyframe, recovery: recovery, lowLatency: lowLatency && !client.transport.generation2,
                                          lostDelta: client.lostDelta, awaitingFirstKeyframe: client.awaitingFirstKeyframe) else {
                 Stats.shared.bump("net.waitKey")
                 if !client.awaitingFirstKeyframe { client.withheldThisSecond += 1 }
@@ -2479,16 +2592,18 @@ final class StreamServer {
                 client.needsKeyframe = true
                 client.keyframeWanted = true
                 // A lost keyframe took the encoder's references with it: only a keyframe recovers.
-                client.lostDelta = !message.isKeyframe
-                judgeEncoder(lossTo: client.device ?? "\(client.connection.endpoint)")
+                client.lostDelta = !message.isKeyframe && !client.transport.generation2
+                if !client.transport.generation2 { judgeEncoder(lossTo: client.device ?? "\(client.connection.endpoint)") }
                 return (false, false)
             }
         }
-        Stats.shared.bump("net.sent")
-        if recovery { Stats.shared.bump("net.refresh") }
-        client.sentThisSecond += 1
-        send(data, to: client, isFrame: true, isKeyframe: message.isKeyframe)
-        return (false, true)
+        let sent = send(data, to: client, isFrame: true, isKeyframe: message.isKeyframe)
+        if sent {
+            Stats.shared.bump("net.sent")
+            if recovery { Stats.shared.bump("net.refresh") }
+            client.sentThisSecond += 1
+        }
+        return (false, sent)
     }
 
     /// A remote client's backlog that never drops a frame: about a quarter second at 8 Mbps, 30
@@ -2556,16 +2671,17 @@ final class StreamServer {
     /// One message to one client, counted (`inflight`, `pendingBytes`, a frame's clocks; away, the
     /// keyframes it is taking); nothing to one that was dropped (`evicts`). Who is dropped is decided
     /// before a frame is paced (`broadcast`) and at the sweep, never here.
+    @discardableResult
     private func send(_ data: Data, to client: Client, isFrame: Bool = false, isKeyframe: Bool = false,
-                      now: TimeInterval = Date().timeIntervalSince1970) {
-        guard !client.evicted else { return }
+                      now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+        guard !client.evicted else { return false }
         if client.transport.quic != nil,
            QUICChannel.route(kind: data.first ?? 255, direction: .hostToDevice) == .bulk {
             // Bulk has its own hard bound. A slow catalog must not consume video's pacing budget.
             guard QUICSendPolicy.acceptsBulk(bytes: data.count, pendingBytes: client.bulkBytes,
                                              pendingMessages: client.bulkMessages) else {
                 client.transport.cancel()
-                return
+                return false
             }
             client.bulkBytes += data.count
             client.bulkMessages += 1
@@ -2577,23 +2693,55 @@ final class StreamServer {
                 client.takenThisSecond += data.count
                 if error != nil { client.sendFailed = true }
             })
-            return
+            return true
         }
+        var datagrams: [Data]?
+        if client.transport.generation >= 2, let quic = client.transport.quic,
+           isFrame || data.first == StreamMessageKind.parameterSets.rawValue {
+            // An already-running encoder may race the first catalog. Never leak a generation-1
+            // video message while the generation-2 device still waits for its negotiating list.
+            guard client.transport.generation2 else {
+                client.needsKeyframe = true; client.keyframeWanted = true; client.lostDelta = false
+                return false
+            }
+            if data.first == StreamMessageKind.parameterSets.rawValue {
+                quic.openVideo()
+                return true // parameter sets belong inside every keyframe unit only
+            }
+            if isFrame {
+                quic.openVideo()
+                let messages = isKeyframe ? [lastParameterSets, data].compactMap { $0 } : [data]
+                let unit = QUICVideoPacketizer.unit(token: client.quicVideo.frame, messages: messages)
+                guard quic.datagramReady, !isKeyframe || lastParameterSets != nil,
+                      let packets = QUICVideoPacketizer.packetize(unit: unit, epoch: client.quicVideo.epoch,
+                        frame: client.quicVideo.frame, keyframe: isKeyframe, loss: client.videoLoss,
+                        sent: UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000)) else {
+                    client.needsKeyframe = true; client.keyframeWanted = true; client.lostDelta = false
+                    onKeyframeNeeded?()
+                    return false
+                }
+                datagrams = packets
+                Stats.shared.bump("quic.videoFrames")
+                Stats.shared.add("quic.videoDatagrams", packets.count)
+                Stats.shared.add("quic.videoParity", packets.filter { $0[$0.startIndex + 1] & 4 != 0 }.count)
+            }
+        }
+        let wireBytes = datagrams?.reduce(0) { $0 + $1.count } ?? data.count
         let remote = client.route.isRemote
         client.inflight += 1
         client.lastSentAt = now
         if client.pendingBytes == 0 { client.lastProgressAt = now }
-        client.pendingBytes += data.count
+        client.pendingBytes += wireBytes
         var keyframeSeq: Int?
         if remote {
             if isKeyframe {
                 client.keyframeSeq += 1
                 keyframeSeq = client.keyframeSeq
-                client.keyframesInFlight.append((client.keyframeSeq, data.count))
-                client.keyframeBytesInFlight += data.count
+                client.keyframesInFlight.append((client.keyframeSeq, wireBytes))
+                client.keyframeBytesInFlight += wireBytes
             }
         } else if isKeyframe {
-            client.homePacing.keyframeSent(bytes: data.count)
+            client.homePacing.keyframeSent(bytes: wireBytes)
         }
         if isFrame {
             client.inflightFrames += 1
@@ -2601,12 +2749,14 @@ final class StreamServer {
             lastFrameAt = ProcessInfo.processInfo.systemUptime
             client.frameTimes.handed(at: ProcessInfo.processInfo.systemUptime, keyframe: isKeyframe)
         }
-        client.transport.send(content: data, completion: .contentProcessed { [weak self, weak client] error in
+        let completed: (NWError?) -> Void = { [weak self, weak client] error in
             guard let client else { return }
             client.inflight -= 1
             if error == nil { client.lastProgressAt = Date().timeIntervalSince1970 } else { client.sendFailed = true }
-            client.pendingBytes -= data.count
-            client.takenThisSecond += data.count
+            if datagrams == nil {
+                client.pendingBytes -= wireBytes
+                client.takenThisSecond += wireBytes
+            }
             if client.fileSlot != nil { self?.pumpFileSlot(client) }
             if remote {
                 if let seq = keyframeSeq, let i = client.keyframesInFlight.firstIndex(where: { $0.seq == seq }) {
@@ -2617,7 +2767,7 @@ final class StreamServer {
             } else {
                 client.homePacing.bytesTaken(pendingBytes: client.pendingBytes)
                 if isKeyframe {
-                    client.homePacing.keyframeTaken(bytes: data.count, pendingBytes: client.pendingBytes)
+                    client.homePacing.keyframeTaken(bytes: datagrams == nil ? wireBytes : 0, pendingBytes: client.pendingBytes)
                 }
             }
             if isFrame {
@@ -2639,7 +2789,33 @@ final class StreamServer {
             // A clipboard image waiting for the connection to be idle looks again (`pumpImage`), once this
             // message's bytes and keyframe are off the books.
             if client.pendingImage != nil { self?.pumpImage(client) }
-        })
+        }
+        if let datagrams, let quic = client.transport.quic {
+            var remaining = datagrams.count
+            var failure: NWError?
+            for packet in datagrams {
+                quic.sendDatagram(packet, completion: .contentProcessed { [weak client] error in
+                    guard let client else { return }
+                    client.pendingBytes -= packet.count
+                    if remote, let seq = keyframeSeq,
+                       let i = client.keyframesInFlight.firstIndex(where: { $0.seq == seq }) {
+                        client.keyframesInFlight[i].bytes -= packet.count
+                        client.keyframeBytesInFlight -= packet.count
+                    } else if !remote {
+                        client.homePacing.bytesTaken(pendingBytes: client.pendingBytes)
+                        if isKeyframe { client.homePacing.keyframeBytesTaken(bytes: packet.count) }
+                    }
+                    client.takenThisSecond += packet.count
+                    if let error { failure = error; client.sendFailed = true }
+                    else { client.lastProgressAt = Date().timeIntervalSince1970 }
+                    remaining -= 1
+                    if remaining == 0 { completed(failure) }
+                })
+            }
+        } else {
+            client.transport.send(content: data, completion: .contentProcessed(completed))
+        }
+        return true
     }
 }
 

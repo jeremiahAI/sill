@@ -1280,5 +1280,24 @@ do {
     }
 }
 
+// Generation 2 removes completed datagram bytes before the last packet of a keyframe.
+// The already-completed portion must not hide a follower backlog from the existing hold cap.
+do {
+    var p = HomePacing()
+    p.keyframeSent(bytes: 1_000_000)
+    p.keyframeBytesTaken(bytes: 900_000)
+    check(p.keyframesInFlight == 1 && p.keyframeBytesInFlight == 100_000, "datagram keyframe remains in flight with only outstanding bytes")
+    var needs = false, first = false
+    let decision = p.decide(isKeyframe: false, hasParameterSets: true, needsKeyframe: &needs,
+        awaitingFirstKeyframe: &first, inflight: 1, inflightFrames: 1,
+        pendingBytes: 100_000 + HomePacing.holdCap + 1, mayAskKeyframe: true)
+    eq(decision, .drop, "partial keyframe completion does not mask excessive followers")
+    check(needs, "partial datagram backlog loss asks for a keyframe")
+    p.keyframeBytesTaken(bytes: 100_000)
+    p.keyframeTaken(bytes: 0, pendingBytes: 12)
+    check(p.keyframesInFlight == 0 && p.keyframeBytesInFlight == 0 && p.backlogFloor == 12,
+          "last datagram completes one keyframe and preserves follower floor")
+}
+
 print("\nhome-pacing: \(passed) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

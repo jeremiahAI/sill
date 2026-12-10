@@ -8,6 +8,8 @@ import StreamProtocol
 final class ClientTransport {
     let connection: NWConnection
     let quic: QUICSession?
+    var generation = 1
+    private(set) var generation2 = false
     var windowListOffer: (() -> Bool)?
     var identity: ObjectIdentifier { ObjectIdentifier(self) }
 
@@ -23,7 +25,8 @@ final class ClientTransport {
            windowListOffer?() == true,
            let header = StreamMessage.parseHeader(Data(content.prefix(StreamMessage.headerLength))),
            var list = Wire.decode(WindowList.self, from: Data(content.dropFirst(StreamMessage.headerLength))) {
-            list.quic = QUICGeneration.current
+            list.quic = quic == nil ? QUICGeneration.current : generation
+            if quic != nil, generation >= 2 { generation2 = true }
             sendRaw(content: StreamMessage(kind: header.kind, timestamp: header.timestamp,
                                            isKeyframe: header.isKeyframe, payload: Wire.encode(list)).serialized(), completion: completion)
             return

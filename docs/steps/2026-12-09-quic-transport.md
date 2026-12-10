@@ -265,3 +265,86 @@ Android (quinn behind JNI, an emulator and then a Galaxy Tab) against `SillHost 
 - Then, on the emulator: QUIC ready in 20-60 ms, first frame 0.8-1.5 s (TCP the same), "over QUIC" in
   the host's line, `quic.clients 1`, input counted over the input stream, Automatic picking QUIC, and
   with UDP blackholed at the relay Automatic on TCP after 270 ms the first time and at once after.
+
+### Step 2: generation-2 datagrams on the Mac (2026-12-10)
+
+Wire authority: `~/Code/sill-quic-spikes/step2/step2-contract.md`, §§1–3 (over the design).
+No third-party dependencies; all changes remain in this worktree, uncommitted.
+
+- Added pure video header/packetizer/clock, GF(256) Cauchy Reed–Solomon encode and erasure decode,
+  type-5/type-6 parsers and input sequencer. Generation 2 is negotiated as the lower supported
+  generation. `ClientStats.videoLoss` is optional, additive, and selects the contract's parity.
+- QUICSession negotiates datagrams for both generations, extracts the flow at group-ready, and
+  also retains/reads datagram flows received through newConnectionHandler (identified solely by
+  usableDatagramFrameSize). Datagram-flow failure does not tear down a generation-1 peer that
+  never offered RFC 9221; a second ready datagram flow remains usable. Datagram flows consume
+  no input/control stream quota. Unknown types
+  and invalid datagrams are ignored; sequencing overflow/invalid stream sequence closes the session.
+- Generation 2 opens the video channel but keeps it idle. Every keyframe unit contains current
+  parameter sets before its frame; data packets precede block parity. Frame numbers advance before
+  pacing/lock/image drops. Every datagram completion subtracts its bytes from pending bytes and,
+  for a keyframe, its outstanding keyframe bytes (remote bookkeeping and HomePacing). Existing pacing chooses whether to send.
+  Failed packetization/unavailable flow marks the client for a keyframe; oversize frames are counted.
+- The encoder repeats parameter sets on every keyframe. Those repeats do not advance epoch:
+  StreamCoordinator now passes the existing process-only encoder epoch with its PS callback;
+  source/encoder restarts (including identical PS) or changed PS do advance it. A connection joining
+  an active stream starts its own epoch at 1. Numeric exhaustion reconnects instead of wrapping IDs.
+- Stream seq prefixes and copies pass through one pure sequencer; moves obey moveSeq/after. Applied
+  records use the extracted original step-1 delivery function, including revocation, pointer/tick
+  accounting and lock checks. Held records retain the first arrival's lock reading and apply the
+  more restrictive reading at delivery. Arrival gaps match the first observation on each carrier;
+  paired/applied timing entries are discarded, unmatched entries remain for exact late matching.
+- Generation 2 waits for real keyframes after loss; completion never acknowledges a datagram as
+  delivered for step 0's LTR policy. Kind 44 keeps its existing delivery path. TCP and generation-1
+  stream framing/routing remain unchanged. Nonzero-only input/gap/video counters use the existing
+  `[1s]` line. The QUIC listener's own line now names generation 2.
+- New `Tests/checks/quic-datagrams` is automatically discovered by run-all.sh/list.sh and CI, as
+  quic-channels was; its mutants enter the generated matrix when tracked. Updated the existing
+  generation assertion and additive-field compatibility checks/mutation needles. Build/wire/layout
+  docs describe the new files, counters and negotiation.
+
+Contract interpretation:
+- The independent 256-block limit is stricter than N<=65535: at most 25,600 data packets per frame.
+- “New parameter sets” means an actual restart/changed format, not the repeated kind-0 message
+  the current encoder emits on every ordinary keyframe. Encoder epoch plus resetForNewStream
+  distinguishes a restart whose bytes are identical.
+- The contract specifies wrapping for `sent` only. Epoch/frame exhaustion closes and reconnects;
+  reliable input uses a wider internal `next` so UInt32 exhaustion cannot apply an old event twice.
+- No discrepancy in the RS reference vector or its four field values was found.
+
+Verification:
+- Release build passes (final 62.36 s), with workspace-local `CLANG_MODULE_CACHE_PATH` and
+  `SWIFTPM_MODULECACHE_OVERRIDE`, `--disable-sandbox --cache-path .build/swiftpm-cache
+  -debug-info-format none`. The literal `swift build -c release` failed because its external
+  module cache is sandbox-denied. Only known cache/probe warnings appeared, no new code warning.
+  Logs: `.build/step2-build.log`, `.build/step2-build-final.log`.
+- `quic-datagrams`: 20,424 assertions, 718 erasure patterns, 10,000 input events, zero failures;
+  `in.misorder` zero, all events applied exactly once/in order. All 30 mutants compile and are
+  caught. Added boundary cases for zero epoch/frame, the final legal block, sliced Data,
+  overflow-safe RS bounds, and frame/epoch numbering. Logs: `.build/checks/quic-datagrams/run.log`
+  and `.build/step2-mutants-final.log`.
+- `Tests/checks/run-all.sh` completed all 103 checks: 89 pass, 14 fail on the same sandbox/system
+  limitations recorded in steps 0/1. The full log is `.build/step2-all.log`; individual outputs
+  are `.build/checks/<name>/run.log`. Specifically: asc (nested sandbox denied); audio-codec
+  (AAC-ELD format unavailable); device-files/fence/message-reader (loopback listener denial,
+  including device-files' timeout); file-hub/file-store (free-space/quarantine metadata);
+  files (media UTTypes); home-model/home-records/protocol (P-256 key/identity creation, protocol
+  trapping at its force-unwrapped key); installed-apps (package metadata); release-ios
+  (process enumeration/timeout handling denied); test-host (Calculator signing identity unreadable).
+  None of those implementation paths changed. Full-suite green is not claimed.
+- Other relevant passes: quic-channels 1,754; compatibility 311; door-policy 20,004;
+  recovery-policy 581; repo-rules 13/13; encoder-mode passes. HomePacing's later focused rerun
+  passes 196/196 (the suite's earlier run had its original 192): four added assertions exercise
+  partial keyframe completion and the follower hold cap. `.build/step2-home-pacing.log`.
+- HEAD e425fd46 and working-tree non-QUIC Stats fixtures produce identical 147-byte stdout
+  (`.build/step2-stdout/{base,new}/stdout`, compared with cmp). The separate QUIC Stats fixture
+  confirms interval sums, maximum gap rather than sum, zero omission and reset
+  (`.build/step2-quic-stats/stdout`). No live CLI stdout comparison is claimed.
+- Loopback smoke could not start: even a probe bind to 127.0.0.1:0 returns EPERM in this sandbox
+  (`.build/step2-smoke.log`). No SillHost was started, no hardware encoder was invoked, and no
+  existing host/process was touched. No commit, push or staging was performed.
+
+No generation-2 client exists yet. Android interoperability (including live extracted/incoming-flow
+races), loss/reassembly timing, actual pacing, input latency and physical input remain end-to-end
+validation. The pure check's reassembler proves byte/erasure recovery, not Android's frame deadline
+or decode behavior; macOS 14/15/Intel runtime behavior also remains untested here.

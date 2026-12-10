@@ -1861,3 +1861,17 @@ Below, "this file" means CLAUDE.md, and "Build and run below" means docs/BUILD-A
   control/input and lazy outgoing reliable streams; `ClientTransport.swift` gives StreamServer one
   stable transport identity and send/cancel path while its control connection stays the coordinator's
   session handle. All three are owned by StreamServer's network queue. No datagram flow in step 1.
+
+
+QUIC generation 2 (beside generation 1):
+- `Sources/StreamProtocol/QUICDatagrams.swift` — type-1 header, frame unit/packetizer, parity
+  amount and per-connection epoch/frame clock.
+- `Sources/StreamProtocol/QUICReedSolomon.swift` — GF(256) Cauchy encode and erasure decode.
+- `Sources/StreamProtocol/QUICInput.swift` — types 5/6 parsing, ordered stream/copy sequencer,
+  move fence and interval counters.
+- `Tests/checks/quic-datagrams/` — pure contract/vector/erasure/sequencer check and single-site
+  mutants; discovered automatically by the check runner, catalog and CI mutation matrix.
+- `QUICSession.swift` also owns extracted and incoming datagram flows; `StreamServer.swift`
+  shares its original input delivery path across sequenced carriers, and accounts each video
+  datagram completion in existing pacing. `StreamCoordinator.swift` carries the encoder epoch
+  beside parameter sets so repeated keyframe parameter sets do not count as stream restarts.

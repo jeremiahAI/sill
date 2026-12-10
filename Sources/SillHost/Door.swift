@@ -179,6 +179,9 @@ final class Door {
         let options = NWProtocolQUIC.Options(alpn: [RemoteTLS.quicALPN])
         options.initialMaxStreamsBidirectional = 1
         options.initialMaxStreamsUnidirectional = 1
+        // s1's transport advertisement includes QUIC framing overhead. The application sends
+        // and accepts at most 1100 bytes, independently of this transport capability ceiling.
+        options.maxDatagramFrameSize = 65535
         options.idleTimeout = 15_000
         RemoteTLS.configure(options.securityProtocolOptions, identity: identity.remote.tls, role: .server,
                             alpns: [], queue: queue) { [weak self] fp, alpn in

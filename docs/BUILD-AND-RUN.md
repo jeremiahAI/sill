@@ -714,7 +714,7 @@ moved there first), and the stats count `in.pinchPhase` and `in.pinchTimeout`; `
 (the picture's pinch through the stroke rule's own path) sends the Mac's pinch under `-Sill.pinchZoomsMac 1`, with
 `-SillLive 1` against such a host only (not yet run: it needs a live simulator). Photos: `Scripts/harness-photos/pinch-duo.cases` and `pinch-ipad.cases`.
 
-### QUIC host, generation 1 (beta)
+### QUIC host, generations 1 and 2 (beta)
 
 `SillHost --pairing --quic` enables the home UDP listener with the TLS home door's exact policy.
 Its default port is ephemeral; `--quic=PORT` sets only this home port (`=0` is ephemeral).
@@ -725,7 +725,8 @@ TCP setup and prints why no UDP door opens (no identity).
 
 Bonjour TXT `q` is only the home UDP port. Signed `MacInfo.quicPort` is only the remote UDP port;
 that listener exists only while Remote Access AND QUIC are on, never for a pairing window alone.
-WindowList.quic is 1 only when the connection's door kind has a ready QUIC listener.
+WindowList.quic advertises 2 only when the connection's door kind has a ready QUIC listener;
+on QUIC itself it carries the minimum of the hello and host generations.
 Sill.app's General settings has Allow QUIC connections (beta), persisted and off by default.
 Turning it off closes both UDP listeners and their sessions and withdraws all QUIC offers.
 No identity means no QUIC listener.
@@ -737,14 +738,30 @@ exercises home origin refusal; `SILL_TEST_REMOTE_ORIGIN=vpn|internet|relay` with
 the remote door; `SILL_TEST_MIN_DEVICE_VERSION` exercises kind 22 on
 control. A device sends channel 1 then hello on its bidirectional control stream; channel 2 then
 ordinary input messages on its one-way input stream. It reads the host's one-way streams by their
-first channel byte. No datagram flow is opened or negotiated. Any path update with a nil remote
+first channel byte. Both generations negotiate a datagram flow; only generation 2 uses it. Any path update with a nil remote
 endpoint or one differing from the admitted endpoint closes silently; the device reconnects and
 is judged afresh. Peer migration API behavior on macOS 14 is unverified. Listener replacement waits
 for cancelled; failures (including waiting/EADDRINUSE) retry every 30 seconds. A cancellation timeout
 retries cancellation without binding over the old socket.
 
-Pure checks: `Tests/checks/run-all.sh quic-channels compatibility door-policy recovery-policy
+Pure checks: `Tests/checks/run-all.sh quic-channels quic-datagrams compatibility door-policy recovery-policy
 encoder-mode repo-rules`. These need no listening socket. This sandbox cannot run a live host;
 release builds here need workspace-local `CLANG_MODULE_CACHE_PATH` and
 `SWIFTPM_MODULECACHE_OVERRIDE`, `--cache-path .build/swiftpm-cache --disable-sandbox`, and
 `-debug-info-format none` to avoid the sandbox-blocked dSYM step.
+
+
+Generation 2's pure wire check is `Tests/checks/run-all.sh --mutants quic-datagrams`. It needs
+no socket or encoder and is automatically included by run-all.sh, list.sh and CI's generated lists.
+It reproduces the contract's RS vector, recovers exhaustive small-frame and random multi-block
+erasures, and applies 10,000 shuffled stream/copy events exactly once in order.
+
+The `[1s]` line adds only nonzero counters: `in.dupDropped`, `in.copyFirst`, `in.held`,
+`in.moveDropped`, `in.misorder` (must stay zero), and `in.gapMs` (largest first stream/copy arrival
+gap, rounded up to milliseconds, not summed across clients). `quic.videoFrames`,
+`quic.videoDatagrams`, `quic.videoParity`, and `quic.videoDropped` count per-client sends/drops.
+Datagram bytes remain in that connection's pending-byte pacing budget until each completion.
+The latest valid `videoLoss` report selects parity; absent reports use the baseline amount.
+A loopback synthetic smoke run uses the four test switches above and
+`--synthetic --remote=<free port> --quic`, for less than 60 seconds, terminating only its own PID.
+Do not use `SillHost --help` (it starts a host).

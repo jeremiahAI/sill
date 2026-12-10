@@ -57,6 +57,17 @@ package final class Stats {
         if wake { DispatchQueue.main.async { self.goFast() } }
     }
 
+    /// Interval totals and maxima for QUIC; zero adds no field to existing stdout.
+    func add(_ key: String, _ value: Int, maximum: Bool = false) {
+        guard value > 0 else { return }
+        lock.lock()
+        if maximum { counts[key] = max(counts[key, default: 0], value) }
+        else { counts[key, default: 0] += value }
+        let wake = armed; armed = false
+        lock.unlock()
+        if wake { DispatchQueue.main.async { self.goFast() } }
+    }
+
     /// Connected clients. With any, the line prints every second even when nothing is counted.
     var activeClients: Int {
         get { lock.lock(); defer { lock.unlock() }; return clients }

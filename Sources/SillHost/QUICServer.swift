@@ -106,7 +106,7 @@ final class QUICServer {
                     if self.wanted, self.retry == nil { self.start() }
                 case .ready where !self.stopping && self.wanted:
                     let bound = Int(l.port?.rawValue ?? 0)
-                    print("QUIC \(self.door.kind == .home ? "home" : "remote") door: UDP \(bound), TLS, reliable streams (generation 1).")
+                    print("QUIC \(self.door.kind == .home ? "home" : "remote") door: UDP \(bound), TLS, streams and datagrams (generation 2).")
                     self.offer(bound)
                 case .failed(let error): self.failed(error)
                 case .waiting(let error):

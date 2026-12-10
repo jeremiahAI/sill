@@ -4,7 +4,7 @@ func check(_ ok: Bool, _ what: String) {
     checks += 1
     if !ok { failures += 1; print("FAIL: \(what)") }
 }
-check(QUICGeneration.current == 1, "streams-only generation")
+check(QUICGeneration.current == 2, "highest generation (generation-1 routes unchanged)")
 check(QUICChannel.allCases.map(\.rawValue) == [1, 2, 3, 4, 5], "channel byte assignments")
 // An independent, explicit snapshot of every assigned kind. New kinds require a reviewed row.
 let kinds: [UInt8] = Array(0...28) + [32, 34, 43, 44, 45, 47, 49, 50, 255]

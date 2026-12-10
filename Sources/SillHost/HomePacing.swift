@@ -270,6 +270,13 @@ package struct HomePacing: Equatable {
         keyframeBytesInFlight += bytes
     }
 
+    /// Generation 2: a datagram completed, but the keyframe still has other packets in flight.
+    /// Remove only these bytes; keyframeTaken marks the whole frame complete once, with zero
+    /// bytes after the last packet. Reliable stream callers continue using keyframeTaken alone.
+    package mutating func keyframeBytesTaken(bytes: Int) {
+        keyframeBytesInFlight -= min(keyframeBytesInFlight, max(0, bytes))
+    }
+
     /// Follows `pendingBytes` down on every send completion (video, catalog, or audio), so a queue
     /// that empties between video frames clears `backlogFloor` immediately.
     package mutating func bytesTaken(pendingBytes: Int) {

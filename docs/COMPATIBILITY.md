@@ -150,7 +150,7 @@ identity-only UDP doors offer `sill-quic/1`, with the same mutual TLS, pinning a
 TCP, without tickets, resumption or 0-RTT. Pairing stays on TCP. QUIC is off by default.
 
 The additive optional fields are `Hello.quic: Int?` (device generation), `WindowList.quic: Int?`
-(host offer, 1 on a connection whose door kind has a ready QUIC listener), and `MacInfo.quicPort: Int?`
+(host offer on a connection whose door kind has a ready QUIC listener), and `MacInfo.quicPort: Int?`
 (the remote UDP port, matching the remote TCP port, only while Remote Access and QUIC are on).
 Bonjour `_sill._tcp` adds `q=<home UDP port>`: the separate home listener's ephemeral port by default.
 Home sessions always use Door(.home); remote sessions always use Door(.remote), including its
@@ -173,11 +173,43 @@ and unknown audio types stay on control; kinds 3, 4 and 5 use bulk; everything e
 Device → host kinds 8, 28 and 47 use input, everything else control. Input kinds are accepted on
 control too; generation 1 promises no ordering between those two streams. Unknown kinds default
 to control. No datagrams, new kind numbers, extra input sequence prefix or video preamble in this
-generation. Both sides use the lower supported generation; this host implements only 1.
+generation. Both sides use the lower supported generation; this host also implements 2 below.
 
 On a QUIC path update, a missing remote endpoint or one differing from the admitted endpoint
 closes without goodbye; the device reconnects and is judged afresh. macOS 14 peer migration endpoint
 tracking has not been proved here. Control goodbyes finish the stream and allow the peer to close,
 or wait the close deadline before cancelling the group. QUIC keep-alive preserves quiet sessions.
-Bulk is bounded separately (16 MiB / 128 pending messages, overflow closes the session) and never
+Bulk is bounded separately (64 MiB / 8,192 pending messages, overflow closes the session) and never
 counts against video pacing. Only video completions reset QUIC's unacknowledged-frame clock.
+
+### Generation 2
+
+`QUICGeneration.current` is 2. QUIC window lists carry the minimum of the device's hello
+and this host's generation (missing/invalid hello generation falls back to 1). TCP window lists
+advertise the highest available generation. Before the first list the device uses generation-1
+control traffic. Both generations negotiate RFC 9221 datagrams, but generation 1 keeps its existing
+stream bytes and input rules. All datagrams are at most 1100 bytes; unknown types are ignored.
+
+The exact authority is `~/Code/sill-quic-spikes/step2/step2-contract.md` §§1–3. Generation 2
+keeps the video stream's channel byte but sends no kinds 0/1 on it. Video type 1 has the contract's
+20-byte header and 1080-byte fragments; each frame unit is token u32, ref u32 (`FFFFFFFF`), then
+complete unchanged StreamMessages. Every keyframe carries current parameter sets first. Epochs
+start at 1 and change on actual restarts, not on repeated parameter sets at ordinary keyframes;
+frame numbers start at 1 and include paced/dropped outputs. Exhausted numbering closes the session
+rather than reusing an old epoch/frame. A frame is limited to 256 blocks of 100 data packets
+(25,600 packets, the stricter limit than the u16 count).
+
+Parity is systematic GF(256) Cauchy Reed–Solomon, polynomial 0x11D, coefficient
+`inverse(i XOR (K+j))`, zero-padded to the longest packet of each block. Data goes first, then
+parity by block. Keyframes get ceil(20% of the first block's K), at least one, or 30% above 5%
+reported loss; deltas get zero, or one above 2%. The last block uses that same R. `ClientStats`
+adds optional `videoLoss: Double?`, percent of missing data packets before parity; nil is omitted.
+
+The input lane prefixes each unchanged kind 8/28/47 message with seq u32, starting at 1. Those
+kinds no longer use control after negotiation. Type 5 copies contain 1–3 length-prefixed messages,
+oldest first; type 6 carries moveSeq u32, after u32, and the unchanged kind 8 pointer-move message.
+The host deduplicates stream/copy records, holds at most 256 gaps (overflow closes), and applies
+strictly in order through the same input path. Moves require a newer moveSeq and an already-applied
+`after`. No new StreamMessage kind, TLS change, feedback type, or datagram LTR acknowledgement.
+Generation 2 recovers through keyframes (kind 44 remains on control); a local datagram completion
+is not a receipt acknowledgement.

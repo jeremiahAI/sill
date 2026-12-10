@@ -677,5 +677,11 @@ if let out {
     ]
     try! JSONSerialization.data(withJSONObject: payloads, options: [.sortedKeys, .prettyPrinted]).write(to: URL(fileURLWithPath: out))
 }
+let lossStats = ClientStats(fps: 60, frameAgeMs: 10, rttMs: 20, device: "test", videoLoss: 5.1)
+check(Wire.decode(ClientStats.self, from: Wire.encode(lossStats))?.videoLoss == 5.1, "video loss additive roundtrip")
+check(Wire.decode(OldClientStats.self, from: Wire.encode(lossStats))?.fps == 60, "old reader skips videoLoss")
+let oldLossStats = ClientStats(fps: 60, frameAgeMs: 10, rttMs: 20, device: "test")
+check(!json(oldLossStats).contains("videoLoss"), "nil loss omitted")
+check(Wire.decode(ClientStats.self, from: Wire.encode(oldLossStats))?.videoLoss == nil, "old stats decode without loss")
 print("\(checks) checks, \(failures) failed")
 exit(failures == 0 ? 0 : 1)
