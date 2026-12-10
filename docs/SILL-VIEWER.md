@@ -8,12 +8,12 @@ swift test
 Scripts/make-app.sh
 ```
 
-Choose **Connect to a Device…** (⌘K) in Sill's menu to open **Your devices**.
-Nearby and saved identities share a card. **Add by address** opens a sheet for
-an address or pairing link and a 12-digit code. Each connection has its own
+Choose **Connect to a Device…** (⌘K) in Sill's menu to open **Connect**.
+Nearby and saved identities share a card. **Add by Address…** opens a sheet for
+an address or pairing link and an optional 12-digit code. Each connection has its own
 window, with Source, Shortcuts/Exact, Capture keyboard, Full Screen and Disconnect
 in the floating toolbar. Move the pointer near the top to reveal it; Reduce Motion
-keeps it visible. Window frames are remembered per host. While Devices or a stream
+keeps it visible. Window frames are remembered per host. While Connect or a stream
 window is open Sill has a Dock icon and a View menu; closing the last viewer window
 returns it to the menu bar.
 
@@ -25,8 +25,9 @@ folder and use `--disable-sandbox --build-system native` with SwiftPM, or set
 `SILL_DISABLE_SANDBOX=1` when invoking `Scripts/make-app.sh`.
 
 Nearby hosts use `_sill._tcp`; saved hosts retain the core's pinned connection and
-pairing behavior. Select a host or choose **Add by address**. Paste a `sill:`
-link or enter the host's address and 12-digit pairing code. Addresses with an
+pairing behavior. Select a host or choose **Add by Address…**. Paste a `sill:`
+link or enter the host's address. Leave the pairing code empty for an already paired
+device; if the host requests pairing, the sheet focuses the code field. Addresses with an
 explicit non-7455 port use the home/plain door (including synthetic hosts); port
 7455 uses TLS. Hosts discovered through Bonjour use their advertised door policy.
 The app reads an existing local host identity and recognition key without creating
