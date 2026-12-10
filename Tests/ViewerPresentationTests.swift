@@ -74,4 +74,11 @@ final class ViewerPresentationTests: XCTestCase {
         XCTAssertEqual(ViewerDevices.endedLine(status: "", name: "terra"), "Disconnected from terra.")
         XCTAssertEqual(ViewerDevices.endedLine(status: "Connection refused", name: "terra"), "Connection refused")
     }
+
+    func testAttemptEndedIgnoresTheLastAttemptsFailure() {
+        XCTAssertTrue(ViewerDevices.attemptEnded(status: "Connection failed", atStart: nil))
+        XCTAssertTrue(ViewerDevices.attemptEnded(status: "Connection refused", atStart: "Connecting to terra…"))
+        XCTAssertFalse(ViewerDevices.attemptEnded(status: "Connection failed", atStart: "Connection failed"))
+        XCTAssertFalse(ViewerDevices.attemptEnded(status: "Connecting to terra…", atStart: nil))
+    }
 }

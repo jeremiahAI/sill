@@ -60,9 +60,12 @@ private enum ViewerStyle {
         window.titlebarAppearsTransparent = true
         window.styleMask.insert(.fullSizeContentView)
         window.collectionBehavior.insert(.fullScreenPrimary)
-        let frameName = "SillStream-\(session.client.state.hostInfo?.macID ?? device?.id ?? "address")"
-        window.setFrameAutosaveName(frameName)
-        window.setFrameUsingName(frameName)
+        // An address window has no frame name until it learns the host's ID (the session sets it then),
+        // so two address windows never fight over one name.
+        if let id = session.client.state.hostInfo?.macID ?? device?.id {
+            window.setFrameAutosaveName("SillStream-\(id)")
+            window.setFrameUsingName("SillStream-\(id)")
+        }
         clampRestoredFrame(window)
         window.appearance = NSAppearance(named: .darkAqua)
         streams[window] = session
@@ -123,6 +126,9 @@ private enum ViewerStyle {
     weak var window: NSWindow?
     private var subscription: AnyCancellable?
     private var deadline: Timer?
+    /// The client's status when this attempt began: a failure line left over from the last
+    /// attempt must not end the new one.
+    private var attemptStatus: String?
     var name: String { device?.name ?? (address.isEmpty ? "New connection" : address) }
     init(device: ViewerDevice?) {
         let client = SillClient()
@@ -148,8 +154,7 @@ private enum ViewerStyle {
                 self.connecting = false
                 if message.localizedCaseInsensitiveContains("code") { self.pairing = true }
             }
-            let status = state.status.lowercased()
-            if status.contains("failed") || status.contains("disconnected") || status.contains("refused") { self.connecting = false }
+            if ViewerDevices.attemptEnded(status: state.status, atStart: self.attemptStatus) { self.connecting = false }
         }
     }
     func connect() {
@@ -158,6 +163,7 @@ private enum ViewerStyle {
         streamView = StreamView(client: client)
         renderID = UUID()
         connecting = true
+        attemptStatus = client.state.status
         guard let device else {
             // An address connection reconnects to the address it used; only a first one asks.
             if !address.isEmpty, (try? client.connect(address: address)) != nil { armDeadline(); return }
@@ -428,6 +434,11 @@ private struct PairingSheet: View {
             connectionDeadline?.cancel()
             connectionDeadline = Task { @MainActor in
                 try? await Task.sleep(for: .seconds(20))
+                // A host still asking its user to approve gets up to two minutes in all.
+                for _ in 0..<20 {
+                    guard !Task.isCancelled, case .working = client.state.pairing else { break }
+                    try? await Task.sleep(for: .seconds(5))
+                }
                 guard !Task.isCancelled else { return }
                 connecting = false
                 addressError = "The connection timed out. Check the address and try again."

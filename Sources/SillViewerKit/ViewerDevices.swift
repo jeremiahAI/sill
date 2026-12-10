@@ -35,6 +35,13 @@ enum ViewerDevices {
         let idle = status.isEmpty || status.localizedCaseInsensitiveContains("looking for")
         return idle ? "Disconnected from \(name)." : status
     }
+    /// Whether the client's status ends a connection attempt. A failure line the client still showed
+    /// when the attempt began (`atStart`) belongs to the last attempt, so it ends nothing.
+    static func attemptEnded(status: String, atStart: String?) -> Bool {
+        guard status != atStart else { return false }
+        let status = status.lowercased()
+        return status.contains("failed") || status.contains("disconnected") || status.contains("refused")
+    }
     static func merge(nearby: [ViewerDevice], saved: [ViewerDevice], ownID: String?, allowSelf: Bool) -> [ViewerDevice] {
         var devices: [String: ViewerDevice] = [:]
         for device in saved + nearby where allowSelf || ownID == nil || device.id != ownID {

@@ -123,11 +123,9 @@ final class StreamView: NSView, NSTextInputClient {
         if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }; closeObserver = nil
         guard let window, !stopped else { releaseKeys(); removeTap(); return }
         focusObserver = NotificationCenter.default.addObserver(forName: NSWindow.didResignKeyNotification,object: window,queue: .main) { [weak self] _ in self?.releaseKeys() }
+        // The window's owner (ViewerWindows) disconnects the session; the view only stops.
         closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,object: window,queue: .main) { [weak self] _ in
-            guard let self else { return }
-            self.stop()
-            let client = self.client
-            client.synchronizeInput { _ in client.disconnect() }
+            self?.stop()
         }
         window.acceptsMouseMovedEvents = true; window.makeFirstResponder(self)
         if captureWanted { updateCapture() }
