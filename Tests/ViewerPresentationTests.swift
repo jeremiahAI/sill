@@ -40,7 +40,7 @@ final class ViewerPresentationTests: XCTestCase {
         XCTAssertEqual(ViewerDevices.addressAction(address: "  \n", code: "123456789012"), .invalid("Enter an address."))
         XCTAssertEqual(ViewerDevices.addressAction(address: " SILL://pair?example ", code: "123"), .link("SILL://pair?example"))
         XCTAssertEqual(ViewerDevices.addressAction(address: "sill:example", code: ""), .link("sill:example"))
-        XCTAssertEqual(ViewerDevices.addressAction(address: " 100.97.200.55:52369 ", code: ""), .connect(address: "100.97.200.55:52369"))
+        XCTAssertEqual(ViewerDevices.addressAction(address: " 192.168.1.20:52369 ", code: ""), .connect(address: "192.168.1.20:52369"))
         XCTAssertEqual(ViewerDevices.addressAction(address: "host", code: " \n"), .connect(address: "host"))
         for code in ["123456789012", "123 456 789 012", "123-456-789-012"] {
             XCTAssertEqual(ViewerDevices.addressAction(address: " host:7455 ", code: code), .pair(code: "123456789012", address: "host:7455"))

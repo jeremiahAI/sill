@@ -332,7 +332,7 @@ private struct PairingSheet: View {
             if client.state.pairingHost == nil || !address.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Address").font(.system(size: 13, weight: .medium))
-                    TextField("100.97.200.55:52369 or a sill: link", text: $address)
+                    TextField("192.168.1.20 or a sill: link", text: $address)
                         .textFieldStyle(.plain).focused($focus, equals: .address)
                         .modifier(AddressFieldStyle()).disabled(busy || client.state.pairingHost != nil)
                     if !addressError.isEmpty { problem(addressError) }
