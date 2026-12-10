@@ -145,9 +145,13 @@ final class QUICSession {
         datagramReady = datagram != nil
     }
 
+    /// Video waits at most a second inside Network.framework: QUIC's congestion window covers
+    /// datagrams too, and without a bound they queue ahead of every stream (pings, input).
+    static let videoContext = NWConnection.ContentContext(identifier: "sill-video", expiration: 1000, priority: 0.1)
+
     func sendDatagram(_ data: Data, completion: NWConnection.SendCompletion) {
         guard !ended, !closing, datagramReady, let datagram, data.count <= 1100 else { fail(completion); return }
-        datagram.send(content: data, contentContext: .defaultMessage, isComplete: true, completion: completion)
+        datagram.send(content: data, contentContext: Self.videoContext, isComplete: true, completion: completion)
     }
 
     /// Preserve the video lane's channel tag in generation 2; it then remains idle.

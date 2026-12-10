@@ -2547,6 +2547,10 @@ final class StreamServer {
     ///   has had none since it was admitted or the stream changed (the first keyframe).
     /// Returns whether to ask for one now. On `queue`. No new Stats key: skipped frames count as
     /// net.waitKey, dropped ones as net.dropped, sent ones as net.sent.
+    /// Generation 2: video datagrams Network.framework has not yet sent, beyond the keyframes
+    /// still draining, before a frame is dropped (about one delta at the away quality).
+    static let datagramBacklogBudget = 32 * 1024
+
     private func paceRemote(_ client: Client, message: StreamMessage, data: Data, recovery: Bool) -> (ask: Bool, sent: Bool) {
         var ask = false
         client.backlogFloor = min(client.backlogFloor, client.pendingBytes)
@@ -2566,7 +2570,8 @@ final class StreamServer {
                 }
                 return (ask, false)
             }
-            guard client.awaitingFirstKeyframe || client.pendingBytes <= Self.remoteBacklogBudget,
+            let budget = client.transport.generation2 ? Self.datagramBacklogBudget : Self.remoteBacklogBudget
+            guard client.awaitingFirstKeyframe || client.pendingBytes <= budget,
                   !message.isKeyframe || lastParameterSets != nil else {
                 // A refresh uses exactly the keyframe's backlog budget, and is requested again
                 // while the client waits. New streams and other interruptions still need an IDR.
@@ -2581,7 +2586,11 @@ final class StreamServer {
             client.lostDelta = false
         } else {
             let tooMuch: Bool
-            if !client.keyframesInFlight.isEmpty {
+            if client.transport.generation2 {
+                // Datagrams share QUIC's congestion window with every stream and Network.framework
+                // queues what the window cannot take ahead of them: keep that queue short.
+                tooMuch = client.pendingBytes - client.keyframeBytesInFlight > Self.datagramBacklogBudget
+            } else if !client.keyframesInFlight.isEmpty {
                 tooMuch = client.pendingBytes - client.keyframeBytesInFlight > Self.remoteHoldCap
             } else {
                 tooMuch = client.pendingBytes > max(Self.remoteBacklogBudget, client.backlogFloor + Self.remoteBacklogSlack)
@@ -2793,8 +2802,11 @@ final class StreamServer {
         if let datagrams, let quic = client.transport.quic {
             var remaining = datagrams.count
             var failure: NWError?
+            let probeAt = DispatchTime.now().uptimeNanoseconds
+            Stats.shared.add("dbg.pendMaxKB", client.pendingBytes / 1024, maximum: true)
             for packet in datagrams {
                 quic.sendDatagram(packet, completion: .contentProcessed { [weak client] error in
+                    Stats.shared.add("dbg.dgLatMaxMs", Int((DispatchTime.now().uptimeNanoseconds - probeAt) / 1_000_000), maximum: true)
                     guard let client else { return }
                     client.pendingBytes -= packet.count
                     if remote, let seq = keyframeSeq,
@@ -2806,7 +2818,7 @@ final class StreamServer {
                         if isKeyframe { client.homePacing.keyframeBytesTaken(bytes: packet.count) }
                     }
                     client.takenThisSecond += packet.count
-                    if let error { failure = error; client.sendFailed = true }
+                    if let error { Stats.shared.bump("dbg.dgErr"); failure = error; client.sendFailed = true }
                     else { client.lastProgressAt = Date().timeIntervalSince1970 }
                     remaining -= 1
                     if remaining == 0 { completed(failure) }
