@@ -182,6 +182,19 @@ public enum RecognitionTag {
 /// before it dials, so it never dials TLS at a plain door, nor plain at a TLS one, by accident.
 /// Not an identifier, and not authentication: anyone can advertise any `p`, which is why a saved
 /// Mac's rows are always dialed pinned, whatever its record says.
+/// The host's OS in its Bonjour TXT record (`os`): "macos", "windows", "android" or "ios", the
+/// values Hello.platform and HostSettingsState.os use. Optional and additive: a viewer shows it as
+/// the device's icon before connecting, and an older device skips the key. Absent on older hosts.
+public enum HostOSTXT {
+    public static let key = "os"
+
+    /// The OS a received record names, lowercased; nil when absent or empty.
+    public static func os(_ record: NWTXTRecord) -> String? {
+        guard case .string(let value)? = record.getEntry(for: key), !value.isEmpty else { return nil }
+        return value.lowercased()
+    }
+}
+
 public enum HomeDoorTXT {
     /// The TXT key.
     public static let key = "p"

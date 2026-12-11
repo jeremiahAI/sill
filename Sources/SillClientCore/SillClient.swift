@@ -13,6 +13,8 @@ public final class SillClient: ObservableObject {
         public let name: String
         public let savedID: String?
         public let route: String
+        /// The host's OS from its Bonjour TXT record; nil when it does not say.
+        public var os: String? = nil
     }
     public struct Stats: Equatable {
         public let fps: Int
@@ -216,7 +218,7 @@ public final class SillClient: ObservableObject {
         let stats = c.linkStats.map { Stats(fps: $0.fps, frameAgeMs: $0.frameAge?.median, rttMs: $0.rtt?.median,
             frameAgeMaxMs: $0.frameAge?.max, rttMaxMs: $0.rtt?.max, audioBehindMs: $0.soundBehindMs, audioLate: $0.soundLate) }
         return State(status: c.status, connected: c.connected,
-                     hosts: c.macs.filter { c.excludedHostID == nil || $0.savedID != c.excludedHostID }.map { Host(id: $0.id, name: $0.name, savedID: $0.savedID, route: $0.route.rawValue) },
+                     hosts: c.macs.filter { c.excludedHostID == nil || $0.savedID != c.excludedHostID }.map { Host(id: $0.id, name: $0.name, savedID: $0.savedID, route: $0.route.rawValue, os: $0.os) },
                      windows: c.windows, apps: c.apps, activeSource: c.active, videoSize: c.videoSize,
                      hostSettings: c.settings.host, hostInfo: c.macInfo,
                      hostOS: c.macInfo?.os ?? c.settings.host?.os ?? "macos", pairing: pairing, pairingHost: c.homeAsk?.name, stats: stats)

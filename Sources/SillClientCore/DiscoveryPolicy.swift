@@ -968,8 +968,10 @@ import Foundation
     public struct RowRecord: Hashable {
         public var tag: String?
         public var door: HomeDoor
+        /// The host's OS from its `os` key (HostOSTXT); nil on older hosts.
+        public var os: String?
 
-        public init(tag: String? = nil, door: HomeDoor) { self.tag = tag; self.door = door }
+        public init(tag: String? = nil, door: HomeDoor, os: String? = nil) { self.tag = tag; self.door = door; self.os = os }
     }
 
     /// What a kept record belongs to (`rowRecords`): one browser's result for one service.
