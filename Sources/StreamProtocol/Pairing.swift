@@ -175,13 +175,6 @@ public enum RecognitionTag {
     }
 }
 
-/// The Bonjour TXT record's `p` (docs/home-pairing-plan.md §3.2), beside the recognition tag `r`:
-/// how the home door speaks. "1": TLS, paired devices only (Require pairing on); "0": TLS, any
-/// device (Require pairing off). No `p`: a plain door (Sill.app from before pairing at home, or
-/// SillHost without --pairing). Any other value reads as "1", the safe side. A device reads it
-/// before it dials, so it never dials TLS at a plain door, nor plain at a TLS one, by accident.
-/// Not an identifier, and not authentication: anyone can advertise any `p`, which is why a saved
-/// Mac's rows are always dialed pinned, whatever its record says.
 /// The host's OS in its Bonjour TXT record (`os`): "macos", "windows", "android" or "ios", the
 /// values Hello.platform and HostSettingsState.os use. Optional and additive: a viewer shows it as
 /// the device's icon before connecting, and an older device skips the key. Absent on older hosts.
@@ -195,6 +188,13 @@ public enum HostOSTXT {
     }
 }
 
+/// The Bonjour TXT record's `p` (docs/home-pairing-plan.md §3.2), beside the recognition tag `r`:
+/// how the home door speaks. "1": TLS, paired devices only (Require pairing on); "0": TLS, any
+/// device (Require pairing off). No `p`: a plain door (Sill.app from before pairing at home, or
+/// SillHost without --pairing). Any other value reads as "1", the safe side. A device reads it
+/// before it dials, so it never dials TLS at a plain door, nor plain at a TLS one, by accident.
+/// Not an identifier, and not authentication: anyone can advertise any `p`, which is why a saved
+/// Mac's rows are always dialed pinned, whatever its record says.
 public enum HomeDoorTXT {
     /// The TXT key.
     public static let key = "p"
