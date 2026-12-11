@@ -99,6 +99,8 @@ device keeps working with Macs from the first public build on, or each says why
   while withheld or nothing streams, and publishes a fresh baseline when it resumes.
 - Pairing as 1.0 does it (docs/home-pairing-plan.md §3): the Bonjour TXT keys `r` (the recognition
   tag) and `p` ("1" pairing required, "0" open, no `p` a plain door, any other value read as "1");
+  hosts since 2026-12 also send `os` ("macos", "windows", ...: the device's icon before connecting),
+  which every older device skips and a device never requires;
   a `sill-pair/1` connection is exactly one kind 19, with no hello (the device gate judges sessions
   only), and one kind 20, then the Mac closes it; kind 19's methods `qr`, `code` and, at the home
   door, `ask` and `cancel` (the remote door answers both `closed`), at `v` 1: a host answers any other `v`

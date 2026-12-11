@@ -53,14 +53,16 @@ import StreamProtocol
     /// The row's word, and VoiceOver's label and hint for it (DiscoveryPolicy.rowWord): how the Mac is
     /// reachable, as before, or "Not paired", "Wired" for an unpaired Mac over the cable, "Update Sill".
     public let homeWord: DiscoveryPolicy.RowWord
+    /// The host's OS from its TXT record (HostOSTXT); nil for a Remote row and for older hosts.
+    public let os: String?
 
     public init(name: String, endpoint: NWEndpoint?, route: Route, macID: String? = nil, savedByName: String? = nil,
          carriesTag: Bool = false, method: DiscoveryPolicy.Method? = nil, wired: NWInterface? = nil, wifi: NWInterface? = nil,
-         door: DiscoveryPolicy.HomeDoor = .plain, homeWord: DiscoveryPolicy.RowWord? = nil) {
+         door: DiscoveryPolicy.HomeDoor = .plain, homeWord: DiscoveryPolicy.RowWord? = nil, os: String? = nil) {
         self.name = name; self.endpoint = endpoint; self.route = route; self.macID = macID; self.savedByName = savedByName
         self.carriesTag = carriesTag
         self.method = method; self.wired = wired; self.wifi = wifi
-        self.door = door; self.homeWord = homeWord ?? .method(method)
+        self.door = door; self.homeWord = homeWord ?? .method(method); self.os = os
     }
 
     /// Reached over peer-to-peer Wi-Fi alone: the one kind of row connected with includePeerToPeer.
@@ -1936,7 +1938,7 @@ import StreamProtocol
                             macID: macID, savedByName: savedByName, carriesTag: carriesTag, method: method,
                             wired: wired.flatMap { name in seen.interfaces.first { $0.name == name } },
                             wifi: wifi.flatMap { name in seen.interfaces.first { $0.name == name } },
-                            door: door, homeWord: word)
+                            door: door, homeWord: word, os: read?.os)
         }
         for mac in next where mac.route == .network && paths.wifi[mac.name] != nil { lastWifiRow[mac.name] = mac }
         // The moment a saved Mac's network row goes is what holds back its remote dial; the last

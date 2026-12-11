@@ -142,3 +142,10 @@ struct TypedAddressDialPolicyTests {
         }
     }
 }
+
+@Test func hostOSComesFromTXTRecord() {
+    #expect(HostOSTXT.os(NWTXTRecord(["r": "tag", "os": "Windows"])) == "windows")
+    #expect(HostOSTXT.os(NWTXTRecord(["r": "tag"])) == nil)
+    #expect(HostOSTXT.os(NWTXTRecord(["os": ""])) == nil)
+}
+

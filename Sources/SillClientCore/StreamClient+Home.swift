@@ -392,7 +392,7 @@ extension StreamClient {
         case .pairingRequired: door = .pairingRequired
         case .open: door = .open
         }
-        return DiscoveryPolicy.RowRecord(tag: txt[RecognitionTag.txtKey], door: door)
+        return DiscoveryPolicy.RowRecord(tag: txt[RecognitionTag.txtKey], door: door, os: HostOSTXT.os(txt))
     }
 
     // MARK: The session gate over TLS

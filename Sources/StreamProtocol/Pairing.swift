@@ -175,6 +175,19 @@ public enum RecognitionTag {
     }
 }
 
+/// The host's OS in its Bonjour TXT record (`os`): "macos", "windows", "android" or "ios", the
+/// values Hello.platform and HostSettingsState.os use. Optional and additive: a viewer shows it as
+/// the device's icon before connecting, and an older device skips the key. Absent on older hosts.
+public enum HostOSTXT {
+    public static let key = "os"
+
+    /// The OS a received record names, lowercased; nil when absent or empty.
+    public static func os(_ record: NWTXTRecord) -> String? {
+        guard case .string(let value)? = record.getEntry(for: key), !value.isEmpty else { return nil }
+        return value.lowercased()
+    }
+}
+
 /// The Bonjour TXT record's `p` (docs/home-pairing-plan.md §3.2), beside the recognition tag `r`:
 /// how the home door speaks. "1": TLS, paired devices only (Require pairing on); "0": TLS, any
 /// device (Require pairing off). No `p`: a plain door (Sill.app from before pairing at home, or

@@ -211,11 +211,11 @@ private struct DevicesView: View {
     let connect: (ViewerDevice?, ViewerSession?) -> Void
     @State private var addressSession: ViewerSession?
     private var devices: [ViewerDevice] {
-        // Neither FoundMac nor SavedMac carries an OS. Use the last connected host's metadata
-        // for both nearby and saved rows; do not guess the platform from a device's name.
+        // A nearby row's OS comes from the host's TXT record (`os`); an older host and a saved
+        // row fall back to the OS the host gave when last connected. Never guessed from the name.
         ViewerDevices.merge(nearby: client.state.hosts.map {
             ViewerDevice(id: $0.savedID ?? $0.id, name: $0.name, nearbyID: $0.route == "remote" ? nil : $0.id,
-                         platform: UserDefaults.standard.string(forKey: "ViewerPlatform-\($0.savedID ?? $0.id)"))
+                         platform: $0.os ?? UserDefaults.standard.string(forKey: "ViewerPlatform-\($0.savedID ?? $0.id)"))
         }, saved: client.viewerSavedHosts.map {
             ViewerDevice(id: $0.id, name: $0.name, lastConnected: $0.lastConnected,
                          platform: UserDefaults.standard.string(forKey: "ViewerPlatform-\($0.id)"))
