@@ -2448,8 +2448,8 @@ final class StreamServer {
                     // Keyframes after the first (an epoch's own are rec.keyMode's or a new stream's).
                     if gen3Sent, message.isKeyframe, !epochKeyframe {
                         Stats.shared.bump("rec.key")
-                        if nackKeyframeAsked { Stats.shared.bump("rec.keyNack") }
-                        else if uptime - keyframeAskedAt > 1 { Stats.shared.bump("rec.keyPeriodic") }
+                        Stats.shared.bump(RecoveryPolicy.keyReason(recovery, nackAsked: nackKeyframeAsked,
+                                                                   sinceAsked: uptime - keyframeAskedAt).rawValue)
                     }
                     if message.isKeyframe { nackKeyframeAsked = false }
                 }

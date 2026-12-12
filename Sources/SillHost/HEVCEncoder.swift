@@ -728,7 +728,7 @@ final class HEVCEncoder {
                 return
             }
             self.bump("enc.out")
-            self.handle(sampleBuffer, epoch: outputEpoch, mode: outputMode, refresh: refresh && !forced, syntheticToken: syntheticToken, acknowledged: ack)
+            self.handle(sampleBuffer, epoch: outputEpoch, mode: outputMode, refresh: refresh && !forced, syntheticToken: syntheticToken, acknowledged: ack, forced: forced)
         }
         if status != noErr {
             // Refused outright; the handler may never run. Free the slot ourselves, or the watchdog
@@ -930,7 +930,7 @@ final class HEVCEncoder {
         if !quiet { Stats.shared.bump(key) }
     }
 
-    private func handle(_ sb: CMSampleBuffer, epoch: UUID, mode: EncoderMode.Mode, refresh: Bool, syntheticToken: Int64?, acknowledged: Int64?) {
+    private func handle(_ sb: CMSampleBuffer, epoch: UUID, mode: EncoderMode.Mode, refresh: Bool, syntheticToken: Int64?, acknowledged: Int64?, forced: Bool) {
         var isKey = true
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
            let first = arr.first, let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
@@ -955,7 +955,8 @@ final class HEVCEncoder {
         // TEST ONLY: a software refresh is an ordinary delta marked recovery. This is correct
         // only because the fake never drops an encoder reference; it does not prove HEVC LTR.
         let frame = RecoveryPolicy.Frame(epoch: epoch, mode: mode, token: mode == .lowLatency ? token : nil,
-                                         recovery: refresh && !isKey, acknowledged: acknowledged)
+                                         recovery: refresh && !isKey, acknowledged: acknowledged,
+                                         forced: forced, refreshAsked: refresh)
         onOutput?(data, isKey, ps, frame)
         onEncoded?(data, isKey, ps)
     }

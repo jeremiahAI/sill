@@ -37,5 +37,16 @@ for key in [false, true] {
         }
     }
 }
+// Why a keyframe went out: the encode says what it asked for (step 3's rec.keyPeriodic held
+// keyframes the host had asked for, a refresh with nothing acknowledged among them).
+func frame(forced: Bool, refresh: Bool) -> RecoveryPolicy.Frame {
+    RecoveryPolicy.Frame(epoch: UUID(), mode: .lowLatency, token: nil, recovery: false, forced: forced, refreshAsked: refresh)
+}
+check(RecoveryPolicy.keyReason(frame(forced: false, refresh: true), nackAsked: false, sinceAsked: 9) == .nack, "a refresh that came out a keyframe is the nack's")
+check(RecoveryPolicy.keyReason(frame(forced: true, refresh: false), nackAsked: true, sinceAsked: 9) == .nack, "a keyframe asked after a nack")
+check(RecoveryPolicy.keyReason(frame(forced: true, refresh: false), nackAsked: false, sinceAsked: 9) == .asked, "a keyframe asked for another reason is not periodic")
+check(RecoveryPolicy.keyReason(frame(forced: false, refresh: false), nackAsked: true, sinceAsked: 0) == .periodic, "one nobody asked for is the encoder's own")
+check(RecoveryPolicy.keyReason(nil, nackAsked: false, sinceAsked: 2) == .periodic && RecoveryPolicy.keyReason(nil, nackAsked: false, sinceAsked: 0.5) == .asked,
+      "without the encoder's word, by time as before")
 print("\(failures == 0 ? "ok" : "FAIL") recovery-policy: \(checks) checks, \(failures) failures")
 exit(failures == 0 ? 0 : 1)
