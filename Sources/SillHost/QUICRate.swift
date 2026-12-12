@@ -63,6 +63,13 @@ struct QUICRate {
         var bytes: Int { packets * 1100 }
     }
     private(set) var sent: [FrameKey: Sent] = [:]
+    /// When each frame of the last 10 s went out: the stale rule's measure of a report's age
+    /// (`sent` keeps 2 s, as long as the device's own entries, which reach the host a one-way
+    /// delay later, so a report could name only frames just pruned with nothing stale about it).
+    private var sentAt: [FrameKey: Double] = [:]
+    /// Points the delay trend needs before it may signal: two points make a slope out of any
+    /// jitter (a trend reset gave 25,106 on the tablet's profile B and cut the rate to 0.9 Mbps).
+    static let trendPoints = 8
     private(set) var target: Double
     private(set) var ceiling: Double
     private(set) var received = 0.0 // bits/s
@@ -134,6 +141,7 @@ struct QUICRate {
     mutating func remember(epoch: UInt16, frame: UInt32, first: UInt32, last: UInt32, packets: Int, now: Double) {
         tick(now: now)
         sent[FrameKey(epoch: epoch, frame: frame)] = Sent(first: first, last: last, packets: packets, at: now)
+        sentAt[FrameKey(epoch: epoch, frame: frame)] = now
         if lastVideo == nil || now - lastVideo! > 1 { silenceAnchor = now }
         lastVideo = now
     }
@@ -144,6 +152,7 @@ struct QUICRate {
 
     private mutating func prune(now: Double) {
         sent = sent.filter { now - $0.value.at <= 2 }
+        if sentAt.count > 64 { sentAt = sentAt.filter { now - $0.value <= 10 } }
         samples.removeAll { now - $0.at > 0.5 }
         measureReceived()
     }
@@ -181,7 +190,7 @@ struct QUICRate {
                 let x = points.reduce(0) { $0 + $1.x } / count
                 let y = points.reduce(0) { $0 + $1.y } / count
                 let denominator = points.reduce(0) { $0 + ($1.x - x) * ($1.x - x) }
-                trend = denominator > 0 ? points.reduce(0) { $0 + ($1.x - x) * ($1.y - y) } / denominator * 20 * 4 : 0
+                trend = denominator > 0 && points.count >= Self.trendPoints ? points.reduce(0) { $0 + ($1.x - x) * ($1.y - y) } / denominator * 20 * 4 : 0
                 reportTrendMaximum = max(reportTrendMaximum, abs(trend))
                 if trend > threshold {
                     if overSince == nil { overSince = arrivalTime }
@@ -211,10 +220,14 @@ struct QUICRate {
         if groups == 0 { signal = .normal }
         // Every frame the report names is older than what the host still remembers (2 s): the
         // queue is longer than the memory, so no delay sample can come. Act as on silence.
-        if groups == 0, !report.entries.isEmpty,
-           let oldest = sent.keys.filter({ $0.epoch == report.epoch }).map(\.frame).min(),
-           report.entries.allSatisfy({ $0.frame < oldest }),
-           staleAt.map({ now - $0 >= 1 }) ?? true {
+        // Its age is the newest named frame's: sent over 2 s and a round trip ago, or before
+        // anything the last 10 s remember.
+        let newest = report.entries.map(\.frame).max()
+        let sentNewest = newest.flatMap { sentAt[FrameKey(epoch: report.epoch, frame: $0)] }
+        let oldestKept = sentAt.keys.filter({ $0.epoch == report.epoch }).map(\.frame).min()
+        let stale = sentNewest.map { now - $0 >= 2 + max(0.5, rtt) }
+            ?? (newest != nil && oldestKept.map { newest! < $0 } == true)
+        if groups == 0, stale, staleAt.map({ now - $0 >= 1 }) ?? true {
             counts.cutSilence += 1
             target = max(300_000, target * 0.5)
             lastOveruse = target

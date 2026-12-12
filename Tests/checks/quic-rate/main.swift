@@ -358,10 +358,10 @@ feed(&threshDown, i: 2, now: 0.01, sent: 10_000, arrival: 10_000)
 check(near(threshDown.threshold, 12.5 + 10 * 0.039 * (0 - 12.5), 0.001), "k_down = 0.039 when |m| < gamma")
 
 var threshUp = QUICRate(ceiling: 2_000_000)
-feed(&threshUp, i: 1, now: 0, sent: 0, arrival: 0)
-feed(&threshUp, i: 2, now: 0.05, sent: 50_000, arrival: 50_000)
+// The trend signals only from its eighth point: warm it up flat first.
+for i in 1...8 { feed(&threshUp, i: i, now: Double(i - 1) * 0.05, sent: Int64(i - 1) * 50_000, arrival: Int64(i - 1) * 50_000) }
 check(near(threshUp.threshold, 6.0, 0.001), "threshold clamps to 6 ms floor")
-feed(&threshUp, i: 3, now: 0.25, sent: 60_000, arrival: 250_000)
+feed(&threshUp, i: 9, now: 0.55, sent: 360_000, arrival: 2_000_000)
 let expectedUp = 6.0 + 100 * 0.0087 * (abs(threshUp.trend) - 6.0)
 check(abs(threshUp.trend) > 6.0 && abs(threshUp.trend) <= 21.0 && near(threshUp.threshold, expectedUp, 0.001),
       "k_up = 0.0087 with dt capped at 100 ms")
@@ -409,6 +409,25 @@ stale.report(feedback(2, frame: 4, first: 2000, last: 3000), now: 10.6, rtt: 0.0
 check(stale.target == 2_000_000, "a second stale report within 1 s does not halve again")
 stale.report(feedback(3, frame: 5, first: 4000, last: 5000), now: 11.5, rtt: 0.04)
 check(stale.target == 1_000_000, "stale again after 1 s halves again")
+// A report naming frames just past the 2 s memory (the device's entries arrive a one-way delay
+// late) is no stale report: nothing is cut.
+var late = QUICRate(ceiling: 4_000_000)
+for f in UInt32(1)...UInt32(80) {
+    let now = 20 + Double(f) * 0.033
+    late.remember(epoch: 1, frame: f, first: f * 33_000, last: f * 33_000 + 5_000, packets: 5, now: now)
+    late.report(QUICFeedback(seq: UInt16(f) + 100, epoch: 1, highest: f, completed: f, bitmap: .max, nack: .max, lossPermille: 0, entries: []), now: now, rtt: 0.04)
+}
+_ = late.takeCounts()
+late.report(QUICFeedback(seq: 200, epoch: 1, highest: 20, completed: 20, bitmap: .max, nack: .max, lossPermille: 0,
+    entries: [.init(frame: 20, first: 1, last: 1000, received: 5, expected: 5)]), now: 22.7, rtt: 0.04)
+check(late.target == 4_000_000 && late.counts.cutSilence == 0, "frames 2.0 s old are not stale (\(late.counts))")
+late.report(QUICFeedback(seq: 201, epoch: 1, highest: 20, completed: 20, bitmap: .max, nack: .max, lossPermille: 0,
+    entries: [.init(frame: 20, first: 1, last: 1000, received: 5, expected: 5)]), now: 23.4, rtt: 0.04)
+check(late.target == 2_000_000, "the same frames 2.7 s old are")
+// A trend from fewer than eight points never signals overuse, however steep.
+var young = QUICRate(ceiling: 8_000_000)
+for i in 1...7 { feed(&young, i: i, now: 700 + Double(i) * 0.033, sent: Int64(i) * 33_000, arrival: Int64(i) * 33_000 + Int64(i * i) * 20_000) }
+check(young.signal != .overuse && young.counts.cutOveruse == 0 && near(young.trend, 0), "seven points: no trend yet")
 // A pipeline restart's new bitrate keeps the learned target and only moves the ceiling.
 stale.setCeiling(3_000_000)
 check(stale.target == 1_000_000 && stale.ceiling == 3_000_000, "setCeiling keeps the learned target")
