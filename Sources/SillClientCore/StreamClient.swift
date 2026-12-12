@@ -1050,6 +1050,11 @@ import StreamProtocol
     /// six, nil from a Mac before 2026-09-27, which is sent none (`sendGesture`). Cleared with the
     /// session.
     @Published public var hostGestures: Int?
+    /// The Mac's last word on whether the streamed app's focused element takes text (kind 64), and a
+    /// count that rises with every such word, so the same focus said twice still counts (StreamScreen
+    /// shows or hides the keyboard on it). Nil from a Mac that does not send it, and after a session.
+    @Published public var macTextFocus: TextFocus?
+    @Published public var textFocusCount = 0
     /// Whether this session's Mac takes a two-finger pinch and turn as its own trackpad gestures
     /// (`WindowList.pinch`: `InputEvent.magnify` and `.rotate`, PinchRouting); nil from a Mac before it,
     /// which is sent neither. Cleared with the session.
@@ -2486,7 +2491,8 @@ import StreamProtocol
         // `files`: it takes files from the Mac (docs/files-plan.md §5.1): a Mac offers it the files its person sends
         // (asked about here first, unless Ask Before Receiving Files is off) and answers its Get Files.
         return Wire.encode(Hello(appVersion: version, build: build, protocol: SillProtocol.current, device: Platform.statsDeviceName,
-                                 audio: AudioCodec.devicePlays, offConsoleView: LockedMac.viewGeneration, files: FilePolicy.deviceTakes, platform: Platform.wireName, keys: Platform.wireName == "macos" ? "exact" : nil))
+                                 audio: AudioCodec.devicePlays, offConsoleView: LockedMac.viewGeneration, files: FilePolicy.deviceTakes, platform: Platform.wireName, keys: Platform.wireName == "macos" ? "exact" : nil,
+                                 textFocus: Platform.wireName == "macos" ? nil : TextFocus.generation))
     }()
 
     /// The hello, the first thing on every session connection, written straight to `c` before
@@ -4056,6 +4062,7 @@ import StreamProtocol
         hostVersion = nil
         hostProtocol = nil
         hostGestures = nil
+        macTextFocus = nil
         hostPinch = nil
         hostPencil = nil
         hostKeyRepeat = nil
@@ -4395,6 +4402,15 @@ import StreamProtocol
     /// This device's switch for three-finger gestures (the Settings panel's This iPad group): on
     /// unless turned off. The device's own preference, never sent to the Mac; read at each gesture.
     public static let gesturesKey = "Sill.trackpadGestures"
+
+    /// This device's switch for Show Keyboard in Text Fields (the Settings panel's This iPad group): on
+    /// unless turned off. While on, the keyboard comes up when the Mac says a text field took focus
+    /// (kind 64) and goes when focus leaves, if that focus brought it up. Never sent to the Mac.
+    public static let autoKeyboardKey = "Sill.autoKeyboard"
+    public static var autoKeyboardOn: Bool {
+        let defaults = UserDefaults.standard
+        return defaults.object(forKey: autoKeyboardKey) == nil || defaults.bool(forKey: autoKeyboardKey)
+    }
     public static var gesturesOn: Bool {
         // `bool(forKey:)`, not `as? Bool`: a launch argument's "0" is a string, which it reads as
         // @AppStorage does, so the switch and the panel always agree.
@@ -5017,6 +5033,12 @@ import StreamProtocol
             }
         case .macPointer:
             receivePointer(data)
+        case .textFocus:
+            guard let focus = Wire.decode(TextFocus.self, from: data) else { return }
+            DispatchQueue.main.async {
+                self.macTextFocus = focus
+                self.textFocusCount &+= 1
+            }
         case .audio:
             // The Mac's sound: a format, or packets (StreamClient+Audio, AudioOutput).
             receiveAudio(header, data)

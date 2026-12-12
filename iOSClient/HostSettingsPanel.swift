@@ -82,6 +82,7 @@ struct HostSettingsPanel: View {
     /// This device's switch for three-finger gestures (docs/trackpad-gestures-plan.md §8): on unless
     /// turned off, read by `StreamClient.sendGesture` at each gesture, never sent.
     @AppStorage(StreamClient.gesturesKey) private var gesturesOn = true
+    @AppStorage(StreamClient.autoKeyboardKey) private var autoKeyboard = true
     /// This device's switch for Reverse Scrolling (issue #143): off unless turned on, read by the
     /// picture's input view and the on-screen trackpad as each scroll begins (`ScrollDirection`), never
     /// sent.
@@ -1311,6 +1312,13 @@ struct HostSettingsPanel: View {
         }
         .id(Self.thumbnailHoldRowID)
         Footnote(text: ThumbnailHold.footnote)
+        Rows {
+            Toggle(isOn: $autoKeyboard) {
+                Text("Show Keyboard in Text Fields").foregroundStyle(Palette.text)
+            }
+            .rowFrame()
+        }
+        Footnote(text: "The keyboard comes up when you click into a text field on the Mac, and goes down when you leave it.")
         Rows {
             Toggle(isOn: $gesturesOn) {
                 Text("Three-Finger Gestures").foregroundStyle(Palette.text)
