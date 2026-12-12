@@ -42,7 +42,9 @@ to the drawn frame, excluding letterboxes.
 
 A trackpad pinch zooms the stream window's own view of the remote screen, from fit
 up to 5×, about the point under the fingers; nothing is sent to the host. While
-zoomed in, two-finger scrolling pans the view instead of scrolling the host. A
+zoomed in, two-finger scrolling pans the view instead of scrolling the host. The
+view also follows the pointer: the mouse near an edge pans that way, and when the
+host's own pointer moves out of sight the view glides after it. A
 two-finger double tap, or View > Zoom to Fit, goes back to fit (View > Zoom In and
 Zoom Out too, without shortcuts, which belong to the remote screen). Clicks map to
 the remote pixel drawn under them at every zoom. Mac hosts receive the physical keys;

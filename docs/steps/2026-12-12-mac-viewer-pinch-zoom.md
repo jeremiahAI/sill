@@ -20,12 +20,21 @@ What it does now, like Screen Sharing and the iOS app's Zoom Picture (`PinchRout
   the remote pixel drawn under them at every zoom. Letterbox clicks are still refused while the
   picture doesn't fill an axis. The cursor rect is the visible part of the picture.
 
+- While zoomed in, the view follows the pointer, the way Chrome Remote Desktop does (Jeremiah, the same
+  day: "the screen should follow the cursor if zoomed in. Just the way remote desktop does"). This
+  Mac's mouse in the 48-point band at an edge pushes the view that way, faster the deeper in, up to
+  900 points a second, and moves the host's pointer with the picture under it, so a drag can reach
+  past the view. The host's own pointer (`onPointer`, only when the host or an app moved it, never
+  this Mac's echo) leaving the view's inner area makes the view glide after it, an ease-out of about
+  0.1 s, until it is back inside. Both stop at the picture's edges. A 60 Hz timer runs only while one
+  of them is moving the view.
+
 Code: `ViewerZoom` (pure, `Sources/SillClientCore/ViewerInput.swift`, next to `ViewerGeometry`),
 `StreamView` (magnify, smartMagnify, scroll routing, layout), `ViewerWindows` and the Sill.app
-View menu. Tests: three in `Tests/ViewerInputTests.swift` (the pixel under the fingers stays put,
-click mapping at 2×, scale and pan clamps, toggle, an unfilled axis stays centred).
+View menu. Tests: five in `Tests/ViewerInputTests.swift` (the pixel under the fingers stays put,
+click mapping at 2×, scale and pan clamps, toggle, an unfilled axis stays centred, the edge push and its stop, the glide after the host's pointer).
 
-Verified: `swift build -c release`; `swift test` (23 tests); `Tests/checks/run-all.sh`.
+Verified: `swift build -c release`; `swift test` (25 tests); `Tests/checks/run-all.sh`.
 
 Not in this change: the Windows viewer (jeremiahAI/sill-windows). Its precision-touchpad pinch
 arrives as `WM_MOUSEWHEEL` with `MK_CONTROL`, and `crates/sill-viewer/src/gui/mod.rs` forwards every

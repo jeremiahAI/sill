@@ -150,6 +150,57 @@ public struct ViewerZoom: Equatable, Sendable {
     }
     public mutating func reset() { scale = 1; focus = CGPoint(x: 0.5, y: 0.5) }
 
+    // MARK: Following the pointer while zoomed in (Jeremiah, 2026-12-12: "the screen should follow the
+    // cursor if zoomed in. Just the way remote desktop does"). Two ways, both smooth: this Mac's mouse
+    // near an edge of the view pushes the view that way, faster the deeper it goes into the edge
+    // band; and the host's own pointer (its mouse, or an app moving it) leaving the view's inner area
+    // eases the view after it until it is back inside. Two-finger scrolling pans as before.
+
+    /// How wide the edge band is in a view of `bounds`: 48 points, or a sixth of a small view's side.
+    public static func margin(in bounds: CGRect) -> CGSize {
+        CGSize(width: min(48, bounds.width / 6), height: min(48, bounds.height / 6))
+    }
+    /// Points a second the view pans with the mouse at the very edge.
+    public static let edgeSpeed: CGFloat = 900
+    /// The pan a second this Mac's mouse at `point` asks for: nothing outside the edge band or at fit,
+    /// up to `edgeSpeed` at the edge itself, toward the edge (the picture moves away from it).
+    public func edgeVelocity(at point: CGPoint, fit: CGRect, bounds: CGRect) -> CGVector {
+        guard zoomed, bounds.contains(point) else { return .zero }
+        let m = Self.margin(in: bounds)
+        func axis(_ p: CGFloat, _ lo: CGFloat, _ hi: CGFloat, _ band: CGFloat) -> CGFloat {
+            guard band > 0 else { return 0 }
+            if p < lo + band { return Self.edgeSpeed * (1 - (p - lo) / band) }
+            if p > hi - band { return -Self.edgeSpeed * (1 - (hi - p) / band) }
+            return 0
+        }
+        let v = CGVector(dx: axis(point.x, bounds.minX, bounds.maxX, m.width), dy: axis(point.y, bounds.minY, bounds.maxY, m.height))
+        // Nothing left to show past that edge: no pan, so the caller can stop its timer.
+        let r = rect(fit: fit, bounds: bounds)
+        return CGVector(dx: (v.dx > 0 && r.minX >= bounds.minX) || (v.dx < 0 && r.maxX <= bounds.maxX) ? 0 : v.dx,
+                        dy: (v.dy > 0 && r.minY >= bounds.minY) || (v.dy < 0 && r.maxY <= bounds.maxY) ? 0 : v.dy)
+    }
+    /// The pan that brings the picture's point `fraction` (the host's pointer) back inside the view
+    /// less its edge band, the least that does; zero when it is inside already, at fit, or when the
+    /// picture has no more to show that way.
+    public func followOffset(for fraction: CGPoint, fit: CGRect, bounds: CGRect) -> CGVector {
+        guard zoomed else { return .zero }
+        let r = rect(fit: fit, bounds: bounds)
+        let q = CGPoint(x: r.minX + fraction.x * r.width, y: r.minY + fraction.y * r.height)
+        let m = Self.margin(in: bounds), inner = bounds.insetBy(dx: m.width, dy: m.height)
+        func axis(_ q: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat { q < lo ? lo - q : q > hi ? hi - q : 0 }
+        var wanted = CGVector(dx: axis(q.x, inner.minX, inner.maxX), dy: axis(q.y, inner.minY, inner.maxY))
+        // As far as the picture's edges allow.
+        wanted.dx = min(bounds.minX - r.minX, max(bounds.maxX - r.maxX, wanted.dx))
+        wanted.dy = min(bounds.minY - r.minY, max(bounds.maxY - r.maxY, wanted.dy))
+        return CGVector(dx: abs(wanted.dx) < 0.5 ? 0 : wanted.dx, dy: abs(wanted.dy) < 0.5 ? 0 : wanted.dy)
+    }
+    /// How much of a follow offset to take in a frame of `dt` seconds: an ease-out of about 0.1 s,
+    /// so the view glides after the pointer rather than jumping.
+    public static func easedStep(_ offset: CGVector, dt: CGFloat) -> CGVector {
+        let k = 1 - exp(-max(0, dt) / 0.1)
+        return CGVector(dx: offset.dx * k, dy: offset.dy * k)
+    }
+
     /// Keeps `focus` where the clamped rect puts it, so a pan past an edge is not stored to undo later.
     private mutating func settle(fit: CGRect, bounds: CGRect) {
         let r = rect(fit: fit, bounds: bounds)
