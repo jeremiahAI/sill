@@ -46,6 +46,111 @@ final class ViewerInputTests: XCTestCase {
         XCTAssertEqual(ViewerGeometry.fraction(CGPoint(x: 110,y: 70),rect: portrait),CGPoint(x: 0.5,y: 0.5))
         XCTAssertNil(ViewerGeometry.fraction(.zero,rect: .zero))
     }
+    func testZoomMapsEveryPointToTheRemotePixelUnderIt() {
+        let bounds = CGRect(x: 0,y: 0,width: 800,height: 600)
+        let video = CGSize(width: 1600,height: 900)  // letterboxed: fit is 800×450 at y 75
+        let fit = ViewerGeometry.rect(in: bounds,video: video)
+        var zoom = ViewerZoom()
+        XCTAssertEqual(zoom.rect(fit: fit,bounds: bounds),fit)
+        // The remote pixel under the fingers stays under them through a pinch.
+        let fingers = CGPoint(x: 200,y: 150)
+        let before = ViewerGeometry.fraction(fingers,rect: fit)!
+        zoom.magnify(by: 1,at: fingers,fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.scale,2)
+        let zoomed = zoom.rect(fit: fit,bounds: bounds)
+        XCTAssertEqual(zoomed.size,CGSize(width: 1600,height: 900))
+        let after = ViewerGeometry.fraction(fingers,rect: zoomed)!
+        XCTAssertEqual(after.x,before.x,accuracy: 1e-9); XCTAssertEqual(after.y,before.y,accuracy: 1e-9)
+        // A click maps to the remote pixel drawn under it: at 2× of a 2× fit every view point is one remote pixel.
+        let click = CGPoint(x: 400,y: 300)
+        let f = ViewerGeometry.fraction(click,rect: zoomed)!
+        XCTAssertEqual(f.x*video.width,(click.x-zoomed.minX)*video.width/zoomed.width,accuracy: 1e-9)
+        XCTAssertTrue(zoomed.contains(bounds),"zoomed in, the picture covers the view: no letterbox to click into")
+        XCTAssertNotNil(ViewerGeometry.fraction(CGPoint(x: 1,y: 1),rect: zoomed))
+    }
+    func testZoomClampsScaleAndPan() {
+        let bounds = CGRect(x: 0,y: 0,width: 400,height: 300)
+        let fit = ViewerGeometry.rect(in: bounds,video: CGSize(width: 400,height: 300))
+        var zoom = ViewerZoom()
+        zoom.magnify(by: -0.5,at: .zero,fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.scale,1); XCTAssertFalse(zoom.zoomed)
+        XCTAssertEqual(zoom.rect(fit: fit,bounds: bounds),fit,"no zooming out past fit")
+        for _ in 0..<50 { zoom.magnify(by: 0.5,at: CGPoint(x: 200,y: 150),fit: fit,bounds: bounds) }
+        XCTAssertEqual(zoom.scale,ViewerZoom.maxScale)
+        // Panning stops at the picture's edges and is not stored past them.
+        zoom.pan(dx: 10_000,dy: 10_000,fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.rect(fit: fit,bounds: bounds).origin,.zero)
+        zoom.pan(dx: -100,dy: 0,fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.rect(fit: fit,bounds: bounds).minX,-100)
+        zoom.pan(dx: -10_000,dy: -10_000,fit: fit,bounds: bounds)
+        let r = zoom.rect(fit: fit,bounds: bounds)
+        XCTAssertEqual(r.maxX,bounds.maxX); XCTAssertEqual(r.maxY,bounds.maxY)
+        XCTAssertEqual(ViewerGeometry.fraction(CGPoint(x: 400,y: 300),rect: r,clamp: true),CGPoint(x: 1,y: 1),"the view's corner is the remote corner")
+        // A two-finger double tap goes back to fit, and from fit to 2× about the fingers.
+        zoom.toggle(at: .zero,fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom,ViewerZoom())
+        zoom.toggle(at: CGPoint(x: 400,y: 300),fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.scale,2)
+        XCTAssertEqual(zoom.rect(fit: fit,bounds: bounds),CGRect(x: -400,y: -300,width: 800,height: 600))
+    }
+    func testZoomKeepsAnUnfilledAxisCentred() {
+        // A tall window on a wide picture: at 1.5× the picture is still shorter than the view, so it stays centred.
+        let bounds = CGRect(x: 0,y: 0,width: 400,height: 800)
+        let fit = ViewerGeometry.rect(in: bounds,video: CGSize(width: 400,height: 200))
+        var zoom = ViewerZoom()
+        zoom.magnify(by: 0.5,at: CGPoint(x: 0,y: 0),fit: fit,bounds: bounds)
+        let r = zoom.rect(fit: fit,bounds: bounds)
+        XCTAssertEqual(r.midY,bounds.midY); XCTAssertEqual(r.minX,0)
+        zoom.pan(dx: 0,dy: 500,fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.rect(fit: fit,bounds: bounds).midY,bounds.midY)
+        XCTAssertNil(ViewerGeometry.fraction(CGPoint(x: 10,y: 10),rect: r),"letterbox clicks are still refused")
+    }
+    func testZoomFollowsTheMouseAtAnEdge() {
+        let bounds = CGRect(x: 0,y: 0,width: 400,height: 300)
+        let fit = ViewerGeometry.rect(in: bounds,video: CGSize(width: 400,height: 300))
+        var zoom = ViewerZoom()
+        XCTAssertEqual(zoom.edgeVelocity(at: CGPoint(x: 1,y: 150),fit: fit,bounds: bounds),.zero,"at fit nothing follows")
+        zoom.zoom(to: 2,at: CGPoint(x: 200,y: 150),fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.edgeVelocity(at: CGPoint(x: 200,y: 150),fit: fit,bounds: bounds),.zero,"the middle is still")
+        // Deeper into the band is faster; the left edge moves the picture right, revealing its left.
+        let shallow = zoom.edgeVelocity(at: CGPoint(x: 40,y: 150),fit: fit,bounds: bounds)
+        let deep = zoom.edgeVelocity(at: CGPoint(x: 2,y: 150),fit: fit,bounds: bounds)
+        XCTAssertGreaterThan(shallow.dx,0); XCTAssertGreaterThan(deep.dx,shallow.dx); XCTAssertEqual(deep.dy,0)
+        let corner = zoom.edgeVelocity(at: CGPoint(x: 399,y: 299),fit: fit,bounds: bounds)
+        XCTAssertLessThan(corner.dx,0); XCTAssertLessThan(corner.dy,0)
+        // Pushing for long enough reaches the picture's edge, and there the push stops.
+        for _ in 0..<600 { let v = zoom.edgeVelocity(at: CGPoint(x: 2,y: 150),fit: fit,bounds: bounds); zoom.pan(dx: v.dx/60,dy: v.dy/60,fit: fit,bounds: bounds) }
+        XCTAssertEqual(zoom.rect(fit: fit,bounds: bounds).minX,0)
+        XCTAssertEqual(zoom.edgeVelocity(at: CGPoint(x: 2,y: 150),fit: fit,bounds: bounds),.zero)
+        // The mouse there now points at the picture's left edge: what the host's pointer is moved to.
+        XCTAssertEqual(ViewerGeometry.fraction(CGPoint(x: 0,y: 150),rect: zoom.rect(fit: fit,bounds: bounds))?.x,0)
+    }
+    func testZoomGlidesAfterTheHostsPointer() {
+        let bounds = CGRect(x: 0,y: 0,width: 400,height: 300)
+        let fit = ViewerGeometry.rect(in: bounds,video: CGSize(width: 400,height: 300))
+        var zoom = ViewerZoom()
+        zoom.zoom(to: 2,at: CGPoint(x: 0,y: 0),fit: fit,bounds: bounds)  // shows the top-left quarter
+        XCTAssertEqual(zoom.followOffset(for: CGPoint(x: 0.25,y: 0.25),fit: fit,bounds: bounds),.zero,"in sight: no pan")
+        // The host moves its pointer to the bottom-right corner, out of sight.
+        let target = CGPoint(x: 0.95,y: 0.9)
+        let offset = zoom.followOffset(for: target,fit: fit,bounds: bounds)
+        XCTAssertLessThan(offset.dx,0); XCTAssertLessThan(offset.dy,0)
+        // Smoothly: a frame takes a part of the way, never all of it, and never overshoots.
+        let step = ViewerZoom.easedStep(offset,dt: 1.0/60)
+        XCTAssertLessThan(abs(step.dx),abs(offset.dx)); XCTAssertGreaterThan(abs(step.dx),0)
+        var frames = 0
+        while zoom.followOffset(for: target,fit: fit,bounds: bounds) != .zero && frames < 300 {
+            let s = ViewerZoom.easedStep(zoom.followOffset(for: target,fit: fit,bounds: bounds),dt: 1.0/60)
+            zoom.pan(dx: s.dx,dy: s.dy,fit: fit,bounds: bounds); frames += 1
+        }
+        XCTAssertGreaterThan(frames,3); XCTAssertLessThan(frames,120,"settles within two seconds")
+        let r = zoom.rect(fit: fit,bounds: bounds)
+        let q = CGPoint(x: r.minX+target.x*r.width,y: r.minY+target.y*r.height)
+        XCTAssertTrue(bounds.contains(q),"the host's pointer is in sight")
+        // At the picture's corner there is nothing more to show: the follow stops rather than chasing.
+        zoom.pan(dx: -10_000,dy: -10_000,fit: fit,bounds: bounds)
+        XCTAssertEqual(zoom.followOffset(for: CGPoint(x: 1,y: 1),fit: fit,bounds: bounds),.zero)
+    }
     func testScroll() {
         XCTAssertEqual(ViewerScroll.boundaries(phase: 0,momentum: 0), [])
         XCTAssertEqual(ViewerScroll.boundaries(phase: 1,momentum: 0), [.began])

@@ -106,6 +106,10 @@ private enum ViewerStyle {
     public func toggleCaptureKeyboard() { active?.capture.toggle() }
     public func toggleFullScreen() { active?.window?.toggleFullScreen(nil) }
     public func disconnect() { active?.disconnect() }
+    public func zoomIn() { active?.streamView.zoomIn() }
+    public func zoomOut() { active?.streamView.zoomOut() }
+    public func zoomToFit() { active?.streamView.zoomToFit() }
+    public var zoomed: Bool { active?.streamView.zoom.zoomed ?? false }
     public var hasActiveStream: Bool { active != nil }
     public var exactKeys: Bool { active?.exact ?? false }
     public var capturesKeyboard: Bool { active?.capture ?? false }

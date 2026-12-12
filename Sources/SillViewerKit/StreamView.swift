@@ -15,6 +15,18 @@ final class StreamView: NSView, NSTextInputClient {
     private var pointer: CGPoint?
     private var keys = ViewerKeys()
     private var scrolling = false
+    /// The window's own zoom of the picture (ViewerZoom); a pinch never reaches the host.
+    private(set) var zoom = ViewerZoom()
+    /// This scroll stroke pans the zoomed picture, its momentum included, instead of going to the host.
+    private var panning = false
+    /// A host scroll a pinch ended: the rest of that stroke is dropped.
+    private var scrollCut = false
+    /// While zoomed in the view follows the pointer (ViewerZoom's "Following the pointer"): this Mac's
+    /// mouse in the view, for the edge push, and the host's own pointer, to keep in sight.
+    private var localMouse: CGPoint?
+    private var followHost = false
+    private var followTimer: Timer?
+    private var lastTick: CFTimeInterval = 0
     private var stopped = false
     private var pendingTextKey: NSEvent?
     private var composing = false
@@ -39,7 +51,7 @@ final class StreamView: NSView, NSTextInputClient {
     init(client: SillClient) {
         self.client = client
         super.init(frame: .zero)
-        wantsLayer = true; layer?.backgroundColor = NSColor.black.cgColor
+        wantsLayer = true; layer?.backgroundColor = NSColor.black.cgColor; layer?.masksToBounds = true
         video.videoGravity = .resizeAspect; layer?.addSublayer(video)
         remoteCursor.zPosition = 10; layer?.addSublayer(remoteCursor)
         banner.textColor = .systemOrange; banner.isHidden = true; addSubview(banner)
@@ -77,7 +89,11 @@ final class StreamView: NSView, NSTextInputClient {
             }
             self.window?.invalidateCursorRects(for: self)
         }
-        client.onPointer = { [weak self] p in self?.pointer = p; self?.needsLayout = true }
+        client.onPointer = { [weak self] p in
+            guard let self else { return }
+            self.pointer = p; self.needsLayout = true
+            if p != nil, self.zoom.zoomed { self.followHost = true; self.startFollowing() }
+        }
         observer = NotificationCenter.default.addObserver(forName: .AVSampleBufferDisplayLayerFailedToDecode,object: video,queue: .main) { [weak self] _ in
             self?.video.flush(); self?.decoder.interrupted()
         }
@@ -107,6 +123,7 @@ final class StreamView: NSView, NSTextInputClient {
     func stop() {
         guard !stopped else { return }
         stopped = true
+        followTimer?.invalidate(); followTimer = nil
         captureWanted = false
         releaseKeys(); removeTap(); recoveryTimer?.invalidate(); recoveryTimer = nil
         if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }; disconnectObserver = nil
@@ -132,9 +149,9 @@ final class StreamView: NSView, NSTextInputClient {
     }
     override func layout() {
         super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true)
-        video.frame = bounds
+        let rect = pictureRect
+        video.frame = videoSize.width > 0 ? rect : bounds
         banner.frame = CGRect(x: 12,y: 12,width: max(0,bounds.width-24),height: 24)
-        let rect = ViewerGeometry.rect(in: bounds,video: videoSize)
         remoteCursor.isHidden = pointer == nil
         if let p = pointer { remoteCursor.position = CGPoint(x: rect.minX+p.x*rect.width,y: rect.minY+p.y*rect.height) }
         CATransaction.commit()
@@ -154,16 +171,69 @@ final class StreamView: NSView, NSTextInputClient {
     }
     override func updateTrackingAreas() {
         super.updateTrackingAreas(); trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: .zero,options: [.activeInKeyWindow,.inVisibleRect,.mouseMoved,.cursorUpdate],owner: self,userInfo: nil))
+        addTrackingArea(NSTrackingArea(rect: .zero,options: [.activeInKeyWindow,.inVisibleRect,.mouseMoved,.cursorUpdate,.mouseEnteredAndExited],owner: self,userInfo: nil))
     }
-    override func resetCursorRects() { addCursorRect(ViewerGeometry.rect(in: bounds,video: videoSize),cursor: cursor) }
+    /// The picture at fit, and where it is drawn at the window's zoom: every point sent to the host maps through the latter.
+    private var fitRect: CGRect { ViewerGeometry.rect(in: bounds,video: videoSize) }
+    private var pictureRect: CGRect { zoom.rect(fit: fitRect,bounds: bounds) }
+    override func resetCursorRects() { addCursorRect(pictureRect.intersection(bounds),cursor: cursor) }
     override func cursorUpdate(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        (ViewerGeometry.rect(in: bounds, video: videoSize).contains(pt) ? cursor : NSCursor.arrow).set()
+        (pictureRect.intersection(bounds).contains(pt) ? cursor : NSCursor.arrow).set()
+    }
+    private func zoomChanged() { needsLayout = true; window?.invalidateCursorRects(for: self) }
+    override func mouseExited(with event: NSEvent) { localMouse = nil }
+    private func startFollowing() {
+        guard followTimer == nil, zoom.zoomed, !stopped else { return }
+        lastTick = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0/60, repeats: true) { [weak self] _ in self?.followTick() }
+        RunLoop.main.add(timer, forMode: .common); followTimer = timer
+    }
+    /// One frame of following: the edge push for this Mac's mouse, then the glide after the host's pointer.
+    /// The timer stops as soon as neither has anything left to do.
+    private func followTick() {
+        let now = CACurrentMediaTime(), dt = CGFloat(min(0.05, now - lastTick)); lastTick = now
+        var moving = false
+        if zoom.zoomed, let p = localMouse, window?.isKeyWindow == true {
+            let v = zoom.edgeVelocity(at: p,fit: fitRect,bounds: bounds)
+            if v != .zero {
+                zoom.pan(dx: v.dx*dt,dy: v.dy*dt,fit: fitRect,bounds: bounds); moving = true
+                // The picture moved under a still mouse: the host's pointer goes with what is under it now.
+                if let f = ViewerGeometry.fraction(p,rect: pictureRect) { client.sendInput(.pointer(.move,x: f.x,y: f.y)) }
+            }
+        }
+        if zoom.zoomed, followHost, !moving, let f = pointer {
+            let offset = zoom.followOffset(for: f,fit: fitRect,bounds: bounds)
+            if offset == .zero { followHost = false } else {
+                let step = ViewerZoom.easedStep(offset,dt: dt)
+                zoom.pan(dx: step.dx,dy: step.dy,fit: fitRect,bounds: bounds); moving = true
+            }
+        } else if !zoom.zoomed { followHost = false }
+        if moving { zoomChanged() } else { followTimer?.invalidate(); followTimer = nil }
+    }
+    override func magnify(with e: NSEvent) {
+        guard videoSize.width > 0 else { return }
+        if e.phase.contains(.began), scrolling {
+            if let p = point(e,clamp: true) { client.sendInput(.scrollGesture(.ended,x: p.x,y: p.y)) }
+            scrolling = false; scrollCut = true
+        }
+        zoom.magnify(by: e.magnification,at: convert(e.locationInWindow,from: nil),fit: fitRect,bounds: bounds)
+        zoomChanged()
+    }
+    override func smartMagnify(with e: NSEvent) {
+        guard videoSize.width > 0 else { return }
+        zoom.toggle(at: convert(e.locationInWindow,from: nil),fit: fitRect,bounds: bounds); zoomChanged()
+    }
+    func zoomIn() { zoomBy(1.5) }
+    func zoomOut() { zoomBy(1/1.5) }
+    func zoomToFit() { zoom.reset(); zoomChanged() }
+    private func zoomBy(_ factor: CGFloat) {
+        guard videoSize.width > 0 else { return }
+        zoom.zoom(to: zoom.scale*factor,at: CGPoint(x: bounds.midX,y: bounds.midY),fit: fitRect,bounds: bounds); zoomChanged()
     }
     private var pressed: Set<PointerAction> = []
     private func point(_ event: NSEvent,clamp: Bool = false) -> CGPoint? {
-        ViewerGeometry.fraction(convert(event.locationInWindow,from: nil),rect: ViewerGeometry.rect(in: bounds,video: videoSize),clamp: clamp)
+        ViewerGeometry.fraction(convert(event.locationInWindow,from: nil),rect: pictureRect,clamp: clamp)
     }
     private func mouse(_ event: NSEvent,_ action: PointerAction) {
         window?.makeFirstResponder(self)
@@ -172,6 +242,8 @@ final class StreamView: NSView, NSTextInputClient {
         guard let p = point(event,clamp: action == .leftUp || action == .rightUp || event.type == .leftMouseDragged || event.type == .rightMouseDragged) else { return }
         if action == .leftDown { pressed.insert(.leftUp) } else if action == .rightDown { pressed.insert(.rightUp) }
         client.sendInput(.pointer(action,x: p.x,y: p.y))
+        localMouse = convert(event.locationInWindow,from: nil)
+        if zoom.zoomed { followHost = false; startFollowing() }
     }
     override func mouseMoved(with e: NSEvent) { mouse(e,.move) }
     override func mouseDragged(with e: NSEvent) { mouse(e,.move) }
@@ -181,8 +253,17 @@ final class StreamView: NSView, NSTextInputClient {
     override func rightMouseDown(with e: NSEvent) { mouse(e,.rightDown) }
     override func rightMouseUp(with e: NSEvent) { mouse(e,.rightUp) }
     override func scrollWheel(with e: NSEvent) {
-        guard !e.phase.contains(.mayBegin), let p = point(e, clamp: scrolling), videoSize.width > 0 else { return }
-        let rect = ViewerGeometry.rect(in: bounds,video: videoSize)
+        guard !e.phase.contains(.mayBegin) else { return }
+        // A stroke is decided as it begins (a wheel's every notch is one): pan while zoomed, else the host's.
+        if e.phase.contains(.began) || (e.phase.isEmpty && e.momentumPhase.isEmpty) { panning = zoom.zoomed && !scrolling; scrollCut = false }
+        if scrollCut { return }
+        if panning {
+            let step: CGFloat = e.hasPreciseScrollingDeltas ? 1 : 10
+            zoom.pan(dx: e.scrollingDeltaX*step,dy: e.scrollingDeltaY*step,fit: fitRect,bounds: bounds); zoomChanged()
+            return
+        }
+        guard let p = point(e, clamp: scrolling), videoSize.width > 0 else { return }
+        let rect = pictureRect
         let phases = ViewerScroll.boundaries(phase: e.phase.rawValue,momentum: e.momentumPhase.rawValue)
         // A lift and momentum can share one NSEvent: end the fingers before starting momentum.
         let transitioning = phases.contains(.ended) && phases.contains(.momentumBegan)
