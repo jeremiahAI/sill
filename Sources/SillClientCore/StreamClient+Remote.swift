@@ -106,14 +106,19 @@ extension StreamClient {
     /// "iPhone" or "iPad", for copy about this device.
     public static var deviceWord: String { Platform.wireName == "macos" ? "Mac" : (Platform.isPhone ? "iPhone" : "iPad") }
 
-    /// DEBUG builds keep 127.0.0.1 for the simulator's tests against a host on this Mac.
+    /// DEBUG builds keep 127.0.0.1 for the simulator's tests against a host on this Mac, and so
+    /// does a test tool that sets `testKeepsLoopback` (SillViewer test: a test host listens on
+    /// loopback alone, so a release build that dropped it had nowhere to dial after pairing).
     public static var keepsLoopback: Bool {
         #if DEBUG
         return true
         #else
-        return false
+        return testKeepsLoopback
         #endif
     }
+
+    /// Set once, before any pairing, by a headless test entry point; never by the apps.
+    public static var testKeepsLoopback = false
 
     // MARK: Saved Macs
 

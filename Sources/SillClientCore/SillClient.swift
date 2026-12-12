@@ -46,6 +46,11 @@ public final class SillClient: ObservableObject {
 
     @Published public private(set) var state: State
     private let client: StreamClient
+    /// A headless test entry point keeps loopback addresses in release builds too (StreamClient.keepsLoopback).
+    public static var keepsLoopbackForTests: Bool {
+        get { StreamClient.testKeepsLoopback }
+        set { StreamClient.testKeepsLoopback = newValue }
+    }
     package static var allowSelf: Bool {
         CommandLine.arguments.contains("--allow-self") || UserDefaults.standard.bool(forKey: "AllowSelf")
     }

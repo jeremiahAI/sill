@@ -79,7 +79,9 @@ value. Script keys are already mapped: the test mode sends them as written.
 The test selects its source after connection, uses VTDecompressionSession, and
 succeeds only after at least the requested frame count and a receipt ping following
 the complete script.
-`--seconds` is an overall deadline including pairing. It writes the last decoded
+`--seconds` is an overall deadline including pairing. After `--code` pairs, the test dials the
+saved host, and it keeps a loopback address (a test host on 127.0.0.1) that release builds of the
+apps drop when they save a host. It writes the last decoded
 image when `--png` is supplied. Standard output contains one summary line:
 `connected_ms`, `first_frame_ms`, `frames`, `fps`, `decode_ms_p50`,
 `decode_ms_p95`, `rtt_ms` (a receipt ping after the script), and application wire `bytes`.
