@@ -262,6 +262,7 @@ final class StreamServer {
     private var lowLatency = false
     private var encoderEpoch: UUID?
     private var lastRefreshRequest: TimeInterval = -.infinity
+    private var refreshOwed = false
     // Generation 3 (step3-contract.md §§2, 5), network queue. Every encoded frame's host-wide
     // number; the low-latency frames of the last 2 s with their LTR token and the TCP clients
     // handed them whole; the newest one acknowledged to VideoToolbox.
@@ -400,8 +401,11 @@ final class StreamServer {
     /// Requests across clients share one clock; a real keyframe request takes priority separately.
     private func askRefresh() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard now - lastRefreshRequest >= 0.1 else { return }
+        // Only a request still owed by the encoder makes another within 100 ms redundant: a loss
+        // after that refresh came out needs one of its own (it would else wait for a retry).
+        guard !refreshOwed || now - lastRefreshRequest >= 0.1 else { return }
         lastRefreshRequest = now
+        refreshOwed = true
         Stats.shared.bump("net.refreshAsked")
         onRefreshNeeded?()
     }
@@ -2421,6 +2425,7 @@ final class StreamServer {
             var sent: Set<ObjectIdentifier> = []
             let epochKeyframe = message.kind == .frame && message.isKeyframe && recovery.map { encoderEpochAtStart != $0.epoch } ?? false
             if message.kind == .frame { sendingRecovery = recovery?.recovery ?? false }
+            if message.kind == .frame, message.isKeyframe || recovery?.recovery == true { refreshOwed = false }
             if message.kind == .frame, let token = recovery?.acknowledged,
                let acked = ackedTokens.last(where: { $0.token == token })?.encoded {
                 encoderAckedEncoded = max(encoderAckedEncoded ?? acked, acked)
