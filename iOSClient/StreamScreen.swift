@@ -204,6 +204,9 @@ struct StreamScreen: View {
     @ObservedObject var client: StreamClient
     @State private var drawerOpen = false
     @State private var keyboardShown = false
+    /// The keyboard came up because a text field on the Mac took focus (kind 64), so it goes down
+    /// again when focus leaves one. A keyboard the person brought up stays.
+    @State private var keyboardByFocus = false
     /// Modifiers held down by the portrait key row until the next key, character or click uses
     /// them. Lives up here so rotating the iPad does not drop a half-typed shortcut: while no key row is on
     /// screen to show it (on its side, full screen) nothing carries it, and upright again the row shows it
@@ -694,7 +697,13 @@ struct StreamScreen: View {
         // Full Keyboard Access (none of which makes a touch): something happening, for its rule.
         .onChange(of: drawerOpen) { _, _ in client.noteAction() }
         .onChange(of: settingsOpen) { _, _ in client.noteAction() }
-        .onChange(of: keyboardShown) { _, _ in client.noteAction() }
+        .onChange(of: keyboardShown) { _, up in
+            client.noteAction()
+            if !up { keyboardByFocus = false }
+        }
+        // A text field on the Mac took focus or lost it (kind 64): the keyboard follows, unless the
+        // person turned that off or something is open over the stream.
+        .onChange(of: client.textFocusCount) { _, _ in macTextFocusChanged() }
         .onChange(of: scaleOpen) { _, _ in client.noteAction() }
         .onChange(of: textScale) { _, _ in client.noteAction() }
         .onChange(of: tourCard, initial: true) { _, card in tourCardChanged(card) }
@@ -1574,6 +1583,18 @@ struct StreamScreen: View {
     /// waiting would act on it (a DEBUG stand-in pressed a card's Next after its session ended), and
     /// now write the next session's `client.tourSession`.
     private func sameSession(_ mark: Date?) -> Bool { client.connected && client.connectedAt == mark }
+    private func macTextFocusChanged() {
+        guard let focus = client.macTextFocus, StreamClient.autoKeyboardOn else { return }
+        let somethingOpen = settingsOpen || drawerOpen || menusOpen || windowMenu != nil || scaleOpen
+        guard !somethingOpen, tourCard == nil, !overlayShown else { return }
+        if focus.editable && !keyboardShown {
+            overlay.setKeyboard(shown: true)
+            keyboardByFocus = true
+        } else if !focus.editable && keyboardShown && keyboardByFocus {
+            keyboardByFocus = false
+            overlay.setKeyboard(shown: false)
+        }
+    }
     /// The card on screen, if any.
     private var tourCard: TourTopic? { tourOnScreen ? tour?.at : nil }
 
