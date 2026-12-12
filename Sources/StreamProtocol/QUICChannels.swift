@@ -35,7 +35,7 @@ public enum QUICChannel: UInt8, Sendable, CaseIterable {
 }
 
 public enum QUICGeneration {
-    public static let current = 2
+    public static let current = 3
 
     public static func negotiated(device: Int?) -> Int {
         min(max(1, device ?? 1), current)

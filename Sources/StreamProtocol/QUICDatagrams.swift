@@ -15,6 +15,8 @@ public struct QUICVideoHeader: Equatable {
     public var tail: UInt16
     public var sent: UInt32
     public var isParity: Bool { flags & 4 != 0 }
+    /// Generation 3 (step3-contract.md §2): a ForceLTRRefresh frame that came out as a delta.
+    public var isRecovery: Bool { flags & 2 != 0 }
 
     public func encoded() -> Data {
         var d = Data([1, flags])
@@ -31,7 +33,7 @@ public struct QUICVideoHeader: Equatable {
             frame: d.readBigEndian(UInt32.self, at: 4), index: d.readBigEndian(UInt16.self, at: 8),
             k: d.readBigEndian(UInt16.self, at: 10), r: b[12], block: b[13],
             tail: d.readBigEndian(UInt16.self, at: 14), sent: d.readBigEndian(UInt32.self, at: 16))
-        guard h.flags & ~UInt8(5) == 0, h.epoch > 0, h.frame > 0,
+        guard h.flags & ~UInt8(7) == 0, h.flags & 3 != 3, h.epoch > 0, h.frame > 0,
               (1...1080).contains(Int(h.tail)), h.k > 0 else { return nil }
         if h.isParity {
             guard h.k <= 100, Int(h.k) + Int(h.r) <= 255, h.r > 0, h.index < UInt16(h.r),
@@ -57,7 +59,7 @@ public enum QUICVideoPacketizer {
         return d
     }
     public static func packetize(unit: Data, epoch: UInt16, frame: UInt32, keyframe: Bool,
-                                 loss: Double?, sent: UInt32) -> [Data]? {
+                                 loss: Double?, sent: UInt32, recovery: Bool = false) -> [Data]? {
         let p = QUICVideoHeader.payloadSize
         guard !unit.isEmpty, unit.count <= QUICVideoHeader.maxPackets * p else { return nil }
         let n = (unit.count + p - 1) / p
@@ -66,7 +68,7 @@ public enum QUICVideoPacketizer {
         let data = (0..<n).map { Data(unit.dropFirst($0 * p).prefix(p)) }
         var packets: [Data] = []
         func packet(_ payload: Data, _ index: Int, _ k: Int, _ block: Int, _ parity: Bool) -> Data {
-            QUICVideoHeader(flags: (keyframe ? 1 : 0) | (parity ? 4 : 0), epoch: epoch,
+            QUICVideoHeader(flags: (keyframe ? 1 : 0) | (recovery && !keyframe ? 2 : 0) | (parity ? 4 : 0), epoch: epoch,
                 frame: frame, index: UInt16(index), k: UInt16(k), r: UInt8(r), block: UInt8(block),
                 tail: UInt16(tail), sent: sent).encoded() + payload
         }

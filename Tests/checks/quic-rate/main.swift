@@ -10,7 +10,7 @@ func near(_ a: Double, _ b: Double, _ tolerance: Double = 0.001) -> Bool { abs(a
 func wire(_ us: Int64) -> UInt32 { UInt32(truncatingIfNeeded: us) }
 func feedback(_ seq: UInt16, frame: UInt32, first: UInt32, last: UInt32, packets: UInt16 = 10,
               epoch: UInt16 = 1, loss: UInt16 = 0) -> QUICFeedback {
-    QUICFeedback(seq: seq, epoch: epoch, highest: frame, completed: frame, bitmap: 1, nack: .max,
+    QUICFeedback(seq: seq, epoch: epoch, highest: frame, completed: frame, bitmap: .max, nack: .max,
                  lossPermille: loss, entries: [.init(frame: frame, first: first, last: last, received: packets, expected: packets)])
 }
 func feed(_ rate: inout QUICRate, i: Int, now: Double, sent: Int64, arrival: Int64,
@@ -36,6 +36,34 @@ for (offset, value) in [(0, 5), (1, 2), (24, 68), (22, 255)] {
     var bad = vector; bad[offset] = UInt8(value)
     check(QUICFeedback.parse(bad) == nil, "reject malformed field \(offset)")
 }
+for (offset, value) in [(1, 3), (1, 0)] {
+    var bad = vector; bad[offset] = UInt8(value)
+    check(QUICFeedback.parse(bad) == nil, "reject version \(value)")
+}
+check(parsed.version == 1 && parsed.decoded == 0 && !parsed.decodedFrame(41), "version 1 carries no decoded set")
+// Version 2 (step3-contract.md §3), the contract's exact vector.
+func bytesOf(_ hex: String) -> Data {
+    let h = hex.replacingOccurrences(of: " ", with: "")
+    return Data(stride(from: 0, to: h.count, by: 2).map { i in
+        UInt8(h[h.index(h.startIndex, offsetBy: i)..<h.index(h.startIndex, offsetBy: i + 2)], radix: 16)! })
+}
+let v2 = bytesOf("02 02 0002 0003 0000002d 0000002d 00000003 0000002b 0000 00 0000002a 00000007")
+check(v2.count == 33, "33-byte version 2 vector")
+let p2 = QUICFeedback.parse(v2)
+check(p2 == QUICFeedback(seq: 2, epoch: 3, highest: 45, completed: 45, bitmap: 3, nack: 43, lossPermille: 0, entries: [],
+                         version: 2, decoded: 42, decodedBitmap: 7), "every field of the version 2 vector")
+check(QUICFeedback.parse((Data([7, 7]) + v2).dropFirst(2)) == p2, "version 2 from sliced data")
+for n in 0..<v2.count { check(QUICFeedback.parse(v2.prefix(n)) == nil, "reject version 2 truncation \(n)") }
+check(QUICFeedback.parse(v2 + Data([0])) == nil, "reject version 2 trailing bytes")
+check(QUICFeedback.parse(v2.prefix(25)) == nil, "version 2 without its trailer")
+check(p2.map { [40, 41, 42, 43, 0, 10].map($0.decodedFrame) } == [true, true, true, false, false, false], "decoded set: 42, 41, 40")
+var wide = v2; wide.replaceSubrange(25..<33, with: bytesOf("00000040 80000001"))
+let pw = QUICFeedback.parse(wide)!
+check(pw.decodedFrame(64) && pw.decodedFrame(33) && !pw.decodedFrame(32) && !pw.decodedFrame(34) && !pw.decodedFrame(65), "decoded bitmap's 32 bits")
+var v2Entries = v2.prefix(25); v2Entries[24] = 66; v2Entries.append(Data(repeating: 0, count: 66 * 16 + 8))
+check(QUICFeedback.parse(v2Entries)?.entries.count == 66, "version 2: 66 entries fit 1089 bytes")
+v2Entries = v2.prefix(25); v2Entries[24] = 67; v2Entries.append(Data(repeating: 0, count: 67 * 16 + 8))
+check(QUICFeedback.parse(v2Entries) == nil, "version 2: 67 entries exceed 1100 bytes")
 var maxReport = vector.prefix(25); maxReport[24] = 67
 maxReport.append(Data(repeating: 0, count: 67 * 16))
 check(QUICFeedback.parse(maxReport)?.entries.count == 67, "67 entries fits 1097 bytes")
@@ -113,9 +141,89 @@ var idle = QUICRate(ceiling: 8_000_000)
 idle.tick(now: 100)
 check(idle.target == 8_000_000, "no silence penalty without video")
 feed(&idle, i: 1, now: 100, sent: 1, arrival: 1000, loss: 200)
-check(idle.target == 7_200_000, "loss above 100 permille decreases proportionally")
-feed(&idle, i: 2, now: 100.05, sent: 50_001, arrival: 51_000, loss: 200)
-check(idle.target == 7_200_000, "loss reduction at most once per second")
+check(idle.target == 8_000_000 && idle.counts.randomLoss == 1 && idle.counts.cutLoss == 0,
+      "loss above 100 permille with a flat trend is random loss: no cut")
+// A run of three frames sent and never completed is congestion, at most once a second.
+var runs = QUICRate(ceiling: 8_000_000)
+for i in 1...5 { runs.remember(epoch: 1, frame: UInt32(i), first: 0, last: 1000, packets: 10, now: 200) }
+runs.report(QUICFeedback(seq: 1, epoch: 1, highest: 5, completed: 5, bitmap: 0b10001, nack: .max, lossPermille: 200, entries: []),
+            now: 200, rtt: 0.04)
+check(runs.target == 7_200_000 && runs.counts.cutLoss == 1, "three frames lost in a row cut proportionally")
+runs.report(QUICFeedback(seq: 2, epoch: 1, highest: 5, completed: 5, bitmap: 0b10001, nack: .max, lossPermille: 200, entries: []),
+            now: 201.5, rtt: 0.04)
+check(runs.target == 7_200_000 && runs.counts.cutLoss == 1, "the same run counts once")
+var two = QUICRate(ceiling: 8_000_000)
+for i in 1...5 { two.remember(epoch: 1, frame: UInt32(i), first: 0, last: 1000, packets: 10, now: 200) }
+two.report(QUICFeedback(seq: 1, epoch: 1, highest: 5, completed: 5, bitmap: 0b11001, nack: .max, lossPermille: 200, entries: []),
+           now: 200, rtt: 0.04)
+check(two.target == 8_000_000, "two frames lost in a row are random loss")
+var withheld = QUICRate(ceiling: 8_000_000)
+for i in [1, 5] { withheld.remember(epoch: 1, frame: UInt32(i), first: 0, last: 1000, packets: 10, now: 200) }
+withheld.report(QUICFeedback(seq: 1, epoch: 1, highest: 5, completed: 5, bitmap: 0b10001, nack: .max, lossPermille: 0, entries: []),
+                now: 200, rtt: 0.04)
+check(withheld.target == 8_000_000, "frames the host withheld make no run")
+check(QUICRate(ceiling: 1).lossRun(QUICFeedback(seq: 1, epoch: 1, highest: 0, completed: 0, bitmap: 0, nack: .max,
+      lossPermille: 0, entries: [])).length == 0, "no run before the first completed frame")
+
+// Profile C: 5 % random packet loss, 20 frames a second of 6 packets and one parity, a report per
+// frame, a control-stream rtt of 2.5 s. Random loss never cuts, and the target climbs off the floor.
+struct LCG { var x: UInt64 = 42; mutating func next() -> Double { x = x &* 6364136223846793005 &+ 1442695040888963407; return Double(x >> 11) / Double(1 << 53) } }
+var lcg = LCG()
+var c = QUICRate(ceiling: 2_000_000)
+var bitmap: UInt32 = 0, completed: UInt32 = 0, history: [(Double, Int, Int)] = []
+var seq: UInt16 = 0, lowest = Double.infinity, cutsC = QUICRate.Counts()
+for i in 1...1200 {
+    let now = 300 + Double(i) * 0.05
+    let sentUs = Int64(now * 1_000_000)
+    c.remember(epoch: 1, frame: UInt32(i), first: wire(sentUs - 2000), last: wire(sentUs), packets: 7, now: now)
+    var arrivals: [Int64] = []
+    for p in 0..<7 where lcg.next() >= 0.05 { arrivals.append(sentUs - 2000 + Int64(p) * 333 + 100_000 + Int64(lcg.next() * 3000)) }
+    history.append((now, 7, 7 - arrivals.count)); history.removeAll { now - $0.0 > 1 }
+    let lost = history.reduce(0) { $0 + $1.2 }, expected = history.reduce(0) { $0 + $1.1 }
+    let whole = arrivals.count >= 6
+    bitmap = whole ? (bitmap << UInt32(UInt32(i) - completed)) | 1 : bitmap
+    if whole { completed = UInt32(i) }
+    seq &+= 1
+    let entries = arrivals.isEmpty ? [] : [QUICFeedback.Entry(frame: UInt32(i), first: wire(arrivals.min()!), last: wire(arrivals.max()!),
+                                                               received: UInt16(arrivals.count), expected: 7)]
+    if lcg.next() < 0.05 { continue } // the report itself lost
+    c.report(QUICFeedback(seq: seq, epoch: 1, highest: UInt32(i), completed: completed, bitmap: bitmap, nack: .max,
+                          lossPermille: UInt16(lost * 1000 / max(1, expected)), entries: entries), now: now, rtt: 2.5)
+    let n = c.takeCounts(); cutsC.cutLoss += n.cutLoss; cutsC.cutSilence += n.cutSilence; cutsC.randomLoss += n.randomLoss
+    cutsC.cutOveruse += n.cutOveruse
+    if i > 600 { lowest = min(lowest, c.target) }
+}
+check(cutsC.cutLoss == 0 && cutsC.cutSilence == 0, "profile C: random loss and lost reports cut nothing (\(cutsC))")
+check(cutsC.randomLoss > 0, "profile C: reports over 100 permille happened and were read as random")
+check(lowest > 900_000, "profile C: the target stays well off the floor (lowest \(Int(lowest)))")
+// A frame that lost a packet is no delay group, however its last arrival reads.
+var tail = QUICRate(ceiling: 8_000_000)
+for i in 1...30 { feed(&tail, i: i, now: 500 + Double(i) * 0.05, sent: Int64(i) * 50_000, arrival: 9_000_000 + Int64(i) * 50_000) }
+tail.remember(epoch: 1, frame: 31, first: wire(31 * 50_000 - 1000), last: wire(31 * 50_000), packets: 10, now: 501.55)
+tail.report(QUICFeedback(seq: 31, epoch: 1, highest: 31, completed: 30, bitmap: .max, nack: .max, lossPermille: 0,
+    entries: [.init(frame: 31, first: wire(9_000_000 + 31 * 50_000), last: wire(9_000_000 + 31 * 50_000 + 400_000), received: 9, expected: 10)]),
+    now: 501.55, rtt: 0.04)
+check(near(tail.trend, 0) && tail.signal == .normal, "a frame missing a packet does not move the trend")
+// Near the last decrease, one packet a round trip with the control stream's rtt clamped to 0.5 s.
+var additive = QUICRate(ceiling: 600_000)
+for i in 10...20 { additive.remember(epoch: 1, frame: UInt32(i), first: 0, last: 1000, packets: 10, now: 600) }
+additive.report(QUICFeedback(seq: 1, epoch: 1, highest: 20, completed: 20, bitmap: .max, nack: .max, lossPermille: 0,
+    entries: [.init(frame: 5, first: 0, last: 1000, received: 10, expected: 10)]), now: 600, rtt: 2.5)
+check(additive.target == 300_000 && additive.counts.cutSilence == 1, "stale report halves and counts as silence")
+for i in 21...41 {
+    let now = 600.3 + Double(i - 21) * 0.05, us = Int64(now * 1_000_000)
+    additive.remember(epoch: 1, frame: UInt32(i), first: wire(us - 1000), last: wire(us), packets: 10, now: now)
+    additive.report(feedback(UInt16(i), frame: UInt32(i), first: wire(us + 99_000), last: wire(us + 100_000)), now: now, rtt: 2.5)
+}
+check(additive.target > 312_000 && additive.target < 330_000, "additive increase reads a 2.5 s rtt as 0.5 s (\(Int(additive.target)))")
+var noisyRising = QUICRate(ceiling: 8_000_000)
+for i in 1...40 { // delay rising 6 ms a frame, then a lossy report: congestion
+    feed(&noisyRising, i: i, now: 400 + Double(i) * 0.05, sent: Int64(i) * 50_000, arrival: 1_000_000 + Int64(i) * 56_000)
+}
+let beforeRising = noisyRising.target
+feed(&noisyRising, i: 41, now: 402.05, sent: 41 * 50_000, arrival: 1_000_000 + 41 * 56_000, loss: 200)
+check(noisyRising.trend > noisyRising.threshold && noisyRising.target <= 0.9 * beforeRising + 1,
+      "loss over 100 permille with the trend rising cuts")
 
 var falling = QUICRate(ceiling: 8_000_000)
 var heldUnderuse = false
@@ -221,7 +329,7 @@ for i in 2...10 {
 }
 let beforeEmptyNormal = noGroupNormal.target
 check(noGroupNormal.received >= 0.5 * beforeEmptyNormal && beforeEmptyNormal < 2_000_000, "setup eligible to increase")
-let emptyNormal = QUICFeedback(seq: 11, epoch: 1, highest: 10, completed: 10, bitmap: 1, nack: .max, lossPermille: 0, entries: [])
+let emptyNormal = QUICFeedback(seq: 11, epoch: 1, highest: 10, completed: 10, bitmap: .max, nack: .max, lossPermille: 0, entries: [])
 noGroupNormal.report(emptyNormal, now: 1.45, rtt: 0.04)
 let afterEmptyNormal = noGroupNormal.target
 check(noGroupNormal.signal == .normal && afterEmptyNormal > beforeEmptyNormal, "empty report in normal state still earns its elapsed increase")

@@ -11,8 +11,8 @@ struct Random: RandomNumberGenerator {
     mutating func int(_ n: Int) -> Int { Int(next() % UInt64(n)) }
 }
 var rng = Random()
-check(QUICGeneration.current == 2, "generation 2")
-for (device, expected): (Int?, Int) in [(nil, 1), (0, 1), (-1, 1), (1, 1), (2, 2), (3, 2), (Int.max, 2)] {
+check(QUICGeneration.current == 3, "generation 3")
+for (device, expected): (Int?, Int) in [(nil, 1), (0, 1), (-1, 1), (1, 1), (2, 2), (3, 3), (4, 3), (Int.max, 3)] {
     check(QUICGeneration.negotiated(device: device) == expected, "negotiation")
 }
 let vector = [Data(0...9), Data((0..<10).map { UInt8($0 * 7 + 3) }), Data([255, 0, 128, 1])]
@@ -125,7 +125,7 @@ check(QUICVideoPacketizer.packetize(unit: Data(), epoch: 1, frame: 1, keyframe: 
 check(QUICVideoPacketizer.packetize(unit: Data(repeating: 0, count: 25_600 * 1080 + 1), epoch: 1, frame: 1, keyframe: true, loss: nil, sent: 0) == nil, "block byte overflow")
 let valid = QUICVideoPacketizer.packetize(unit: Data(repeating: 2, count: 2200), epoch: 1, frame: 1, keyframe: true, loss: nil, sent: 0)![0]
 for length in 0...20 { check(QUICVideoHeader.parse(Data(valid.prefix(length))) == nil, "short header") }
-for (offset, byte): (Int, UInt8) in [(0, 2), (1, 2), (1, 8), (8, 255), (10, 255), (12, 255), (13, 2), (14, 255)] {
+for (offset, byte): (Int, UInt8) in [(0, 2), (1, 3), (1, 8), (8, 255), (10, 255), (12, 255), (13, 2), (14, 255)] {
     var d = valid; d[offset] = byte
     check(QUICVideoHeader.parse(d) == nil, "garbled header \(offset)")
 }
@@ -152,6 +152,22 @@ for bad in 0..<6 {
     if bad == 4 { h.epoch = 0 }
     if bad == 5 { h.frame = 0 }
     check(QUICVideoHeader.parse(h.encoded() + Data(repeating: 0, count: 7)) == nil, "bad parity bounds")
+}
+
+// Generation 3: flags bit1 marks a recovery delta; never together with the keyframe bit.
+let recoveryPackets = QUICVideoPacketizer.packetize(unit: QUICVideoPacketizer.unit(token: 9, ref: 7, messages: [Data(repeating: 1, count: 2000)]),
+    epoch: 2, frame: 9, keyframe: false, loss: 2, sent: 5, recovery: true)!
+check(recoveryPackets.allSatisfy { QUICVideoHeader.parse($0)?.isRecovery == true }, "recovery flag on every packet, parity included")
+check(recoveryPackets.map { $0[1] } == [2, 2, 6], "recovery flags exact")
+check(recoveryPackets[0].subdata(in: 20..<28) == Data([0, 0, 0, 9, 0, 0, 0, 7]), "unit token and ref")
+let recoveryKey = QUICVideoPacketizer.packetize(unit: Data(repeating: 1, count: 100), epoch: 2, frame: 9, keyframe: true,
+    loss: 0, sent: 5, recovery: true)!
+check(recoveryKey.allSatisfy { QUICVideoHeader.parse($0)?.isRecovery == false }, "a refresh that came out as a keyframe is no recovery frame")
+let plainDelta = QUICVideoPacketizer.packetize(unit: Data(repeating: 1, count: 100), epoch: 2, frame: 9, keyframe: false, loss: 0, sent: 5)!
+check(plainDelta[0][1] == 0, "ordinary delta flags 0")
+for flags: UInt8 in [3, 7, 8, 16, 128] {
+    var h = QUICVideoHeader.parse(plainDelta[0])!; h.flags = flags
+    check(QUICVideoHeader.parse(h.encoded() + plainDelta[0].dropFirst(20)) == nil, "reject flags \(flags)")
 }
 
 func event(_ seq: UInt32) -> StreamMessage {

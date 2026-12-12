@@ -1,6 +1,7 @@
 import Foundation
 
-/// Step 2 §6.1. No transport or clock: offsets are relative even for a sliced Data.
+/// Step 2 §6.1; version 2 (step3-contract.md §3) adds the decoded trailer. No transport or clock:
+/// offsets are relative even for a sliced Data.
 struct QUICFeedback: Equatable {
     struct Entry: Equatable {
         let frame: UInt32
@@ -17,6 +18,17 @@ struct QUICFeedback: Equatable {
     let nack: UInt32
     let lossPermille: UInt16
     let entries: [Entry]
+    var version: UInt8 = 1
+    /// Version 2: the newest frame of `epoch` handed to the decoder (0 if none), and bit i = frame
+    /// (decoded − i) was handed to it.
+    var decoded: UInt32 = 0
+    var decodedBitmap: UInt32 = 0
+
+    /// Version 2: the device handed `frame` of this report's epoch to its decoder.
+    func decodedFrame(_ frame: UInt32) -> Bool {
+        guard version >= 2, decoded > 0, frame > 0, frame <= decoded, decoded - frame < 32 else { return false }
+        return decodedBitmap & (1 << (decoded - frame)) != 0
+    }
 
     static func parse(_ data: Data) -> Self? {
         guard (25...1100).contains(data.count) else { return nil }
@@ -24,15 +36,17 @@ struct QUICFeedback: Equatable {
         func u16(_ i: Int) -> UInt16 { UInt16(b[i]) << 8 | UInt16(b[i + 1]) }
         func u32(_ i: Int) -> UInt32 { UInt32(u16(i)) << 16 | UInt32(u16(i + 2)) }
         let n = Int(b[24])
-        guard b[0] == 2, b[1] == 1, n <= 67, b.count == 25 + n * 16,
+        guard b[0] == 2, b[1] == 1 || b[1] == 2, n <= 67, b.count == 25 + n * 16 + (b[1] == 2 ? 8 : 0),
               u16(22) <= 1000 else { return nil }
         let entries = (0..<n).map { index in
             let i = 25 + index * 16
             return Entry(frame: u32(i), first: u32(i + 4), last: u32(i + 8),
                          received: u16(i + 12), expected: u16(i + 14))
         }
+        let end = 25 + n * 16
         return Self(seq: u16(2), epoch: u16(4), highest: u32(6), completed: u32(10),
-                    bitmap: u32(14), nack: u32(18), lossPermille: u16(22), entries: entries)
+                    bitmap: u32(14), nack: u32(18), lossPermille: u16(22), entries: entries,
+                    version: b[1], decoded: b[1] == 2 ? u32(end) : 0, decodedBitmap: b[1] == 2 ? u32(end + 4) : 0)
     }
 }
 
@@ -57,6 +71,16 @@ struct QUICRate {
     private(set) var threshold = 12.5
     private(set) var signal = Signal.normal
     private(set) var lastOveruse: Double?
+    /// Why the target moved or did not, since the last `takeCounts` (the `[1s]` line's `rate.cut*`
+    /// and `rate.noInc*`): step3-contract.md §5, "Rate controller on random loss".
+    struct Counts: Equatable {
+        var cutOveruse = 0, cutLoss = 0, cutSilence = 0
+        var noIncrease = 0, noIncUnderuse = 0, noIncHold = 0, noIncRecv = 0, noIncCeiling = 0
+        /// Reports over 100 ‰ that did not cut: loss parity and nacks recover, the trend not rising.
+        var randomLoss = 0
+    }
+    private(set) var counts = Counts()
+    private var lastRun: FrameKey?
     private var sequence: UInt16?
     private var lastReport: Double?
     private var lastVideo: Double?
@@ -78,6 +102,28 @@ struct QUICRate {
     mutating func setCeiling(_ value: Double) {
         ceiling = max(300_000, value)
         target = min(target, ceiling)
+    }
+
+    mutating func takeCounts() -> Counts {
+        defer { counts = Counts() }
+        return counts
+    }
+
+    /// The longest run of frames this host sent before `completed` that never completed, and the
+    /// newest frame of that run (bitmap bit i = frame completed − i). A frame it numbered but
+    /// withheld (waiting for a keyframe, the lock gate) breaks no run and makes none.
+    func lossRun(_ report: QUICFeedback) -> (length: Int, newest: UInt32) {
+        var best = (length: 0, newest: UInt32(0)), run = 0
+        let span = Int(min(32, report.completed))
+        for i in 1..<max(1, span) {
+            let frame = report.completed - UInt32(i)
+            guard sent[FrameKey(epoch: report.epoch, frame: frame)] != nil else { continue }
+            if report.bitmap & (1 << UInt32(i)) == 0 {
+                run += 1
+                if run > best.length { best = (run, frame + UInt32(run - 1)) }
+            } else { run = 0 }
+        }
+        return best
     }
 
     init(ceiling: Double) {
@@ -119,6 +165,9 @@ struct QUICRate {
             if Self.milliseconds(entry.last, entry.first) >= 0 {
                 samples.append(RateSample(at: now, first: entry.first, last: entry.last, bytes: Double(entry.received) * 1100))
             }
+            // A frame that lost a packet has a wrong last arrival (its tail may be the packet lost):
+            // random loss must not read as a delay trend. Only whole frames are groups.
+            guard entry.expected > 0, entry.received >= entry.expected else { continue }
             if let p = previous, p.key.epoch == key.epoch {
                 guard key.frame >= p.key.frame else { continue }
                 let dt = Self.milliseconds(entry.last, p.arrival)
@@ -166,6 +215,7 @@ struct QUICRate {
            let oldest = sent.keys.filter({ $0.epoch == report.epoch }).map(\.frame).min(),
            report.entries.allSatisfy({ $0.frame < oldest }),
            staleAt.map({ now - $0 >= 1 }) ?? true {
+            counts.cutSilence += 1
             target = max(300_000, target * 0.5)
             lastOveruse = target
             decreasedAt = now
@@ -176,24 +226,38 @@ struct QUICRate {
             switch signal {
             case .overuse:
                 if !holding, received > 0 {
+                    if 0.85 * received < target { counts.cutOveruse += 1 }
                     target = min(ceiling, max(300_000, min(target, 0.85 * received)))
                     lastOveruse = target
                     decreasedAt = now
                 }
             case .normal:
-                if !holding, received >= 0.5 * target {
-                    if lastOveruse == nil || target < 0.9 * lastOveruse! {
-                        target *= pow(1.08, elapsed)
-                    } else {
-                        target += 1100 * 8 * elapsed / max(0.001, rtt)
-                    }
+                if holding { counts.noIncrease += 1; counts.noIncHold += 1 }
+                else if received < 0.5 * target { counts.noIncrease += 1; counts.noIncRecv += 1 }
+                else if target >= ceiling { counts.noIncrease += 1; counts.noIncCeiling += 1 }
+                else if lastOveruse == nil || target < 0.9 * lastOveruse! {
+                    target *= pow(1.08, elapsed)
+                } else {
+                    // The round trip is the control stream's ping, which waits behind its own
+                    // retransmissions under random loss (1.6–4 s on profile C, where the datagram
+                    // path's is ~0.2 s): read as is, one packet a round trip is a few kbit/s a second.
+                    target += 1100 * 8 * elapsed / min(0.5, max(0.05, rtt))
                 }
-            case .underuse: break
+            case .underuse: counts.noIncrease += 1; counts.noIncUnderuse += 1
             }
         }
-        if report.lossPermille > 100, lossAt.map({ now - $0 >= 1 }) ?? true {
-            target *= 1 - 0.5 * Double(report.lossPermille) / 1000
+        // Loss is congestion only in runs (≥ 3 frames in a row that never completed) or when over
+        // 100 ‰ with the delay trend rising; otherwise parity and nacks recover it (random loss).
+        let run = lossRun(report)
+        let newRun = run.length >= 3 && lastRun.map { $0.epoch != report.epoch || run.newest > $0.frame } ?? true
+        if newRun { lastRun = FrameKey(epoch: report.epoch, frame: run.newest) }
+        let congested = newRun || (report.lossPermille > 100 && trend > threshold)
+        if congested, lossAt.map({ now - $0 >= 1 }) ?? true {
+            target *= 1 - 0.5 * Double(max(report.lossPermille, newRun ? 100 : 0)) / 1000
             lossAt = now
+            counts.cutLoss += 1
+        } else if report.lossPermille > 100, !congested {
+            counts.randomLoss += 1
         }
         target = min(ceiling, max(300_000, target))
         return true
@@ -220,6 +284,7 @@ struct QUICRate {
         if let previous, !sent.keys.contains(previous.key) { self.previous = nil }
         guard let lastVideo, now - lastVideo <= 1,
               let anchor = silenceAnchor, now - anchor >= 1 else { return }
+        counts.cutSilence += 1
         target = max(300_000, target * 0.5)
         silenceAnchor = now
     }

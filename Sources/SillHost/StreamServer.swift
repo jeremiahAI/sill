@@ -1322,7 +1322,9 @@ final class StreamServer {
             guard let self, let client, client.transport.generation2,
                   self.clients[ObjectIdentifier(client.connection)] === client else { return }
             if data.first == 2 {
-                guard let report = QUICFeedback.parse(data) else { return }
+                // Generation 3 sends version 2 only; a version 1 report from it is dropped (§3).
+                guard let report = QUICFeedback.parse(data),
+                      report.version == (client.transport.generation3 ? 2 : 1) else { return }
                 self.ensureRate(client)
                 if client.quicRate?.report(report, now: ProcessInfo.processInfo.systemUptime, rtt: client.rateRTT) == true {
                     client.lastHeardAt = Date().timeIntervalSince1970
@@ -1331,6 +1333,7 @@ final class StreamServer {
                     if let rate = client.quicRate {
                         Stats.shared.add("rate.trendMs", Int(rate.reportTrendMaximum.rounded(.up)), maximum: true)
                         if rate.signal == .overuse { Stats.shared.bump("rate.overuse") }
+                        Self.addRateCounts(client.quicRate?.takeCounts())
                     }
                     self.publishRate()
                 }
@@ -1640,11 +1643,22 @@ final class StreamServer {
         }
     }
 
+    /// step3-contract.md §5: why each controller moved its target, or did not raise it.
+    private static func addRateCounts(_ counts: QUICRate.Counts?) {
+        guard let c = counts else { return }
+        for (key, n) in [("rate.cutOveruse", c.cutOveruse), ("rate.cutLoss", c.cutLoss), ("rate.cutSilence", c.cutSilence),
+                         ("rate.noIncrease", c.noIncrease), ("rate.noIncUnderuse", c.noIncUnderuse), ("rate.noIncHold", c.noIncHold),
+                         ("rate.noIncRecv", c.noIncRecv), ("rate.noIncCeiling", c.noIncCeiling), ("rate.randomLoss", c.randomLoss)] where n > 0 {
+            Stats.shared.add(key, n)
+        }
+    }
+
     private func publishRate() {
         let now = ProcessInfo.processInfo.systemUptime
         for client in clients.values where client.transport.generation2 && !client.evicted {
             ensureRate(client)
             client.quicRate?.tick(now: now)
+            Self.addRateCounts(client.quicRate?.takeCounts())
         }
         let rates = rateCeiling == nil ? [] : clients.values.filter { $0.transport.generation2 && !$0.evicted }.compactMap { $0.quicRate }
         let lowest = rates.min { $0.target < $1.target }

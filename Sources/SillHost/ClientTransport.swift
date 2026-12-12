@@ -10,6 +10,8 @@ final class ClientTransport {
     let quic: QUICSession?
     var generation = 1
     private(set) var generation2 = false
+    /// Generation 3 (step3-contract.md): generation 2 plus acks, nacks and recovery frames.
+    var generation3: Bool { generation2 && generation >= 3 }
     var windowListOffer: (() -> Bool)?
     var identity: ObjectIdentifier { ObjectIdentifier(self) }
 
