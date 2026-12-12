@@ -33,6 +33,7 @@ enum Headless {
         else { throw Failure("source must be desktop or window:<id>") }
         let script = try value("--script").map { try JSONDecoder().decode([Step].self,from: Data(contentsOf: URL(fileURLWithPath: $0))) } ?? []
         guard script.allSatisfy({ $0.delay.isFinite && $0.delay >= 0 }) else { throw Failure("script delays must be finite and nonnegative") }
+        SillClient.keepsLoopbackForTests = true    // a test host is reached at 127.0.0.1, also after pairing
         let client = SillClient()
         let decoder = VideoDecoder(); decoder.headless = true
         let start = CACurrentMediaTime()
