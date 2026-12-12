@@ -12,6 +12,10 @@ struct QUICRecovery {
     private struct Sent { let frame: UInt32; let encoded: Int; let at: Double }
     private(set) var epoch: UInt16 = 0
     private var sent: [Sent] = []
+    /// The last frames sent, whatever their age: a recovery frame's `ref` may name an acknowledged
+    /// frame older than 2 s (a still window), and the device remembers its last 64 decoded frames.
+    private var numbers: [(frame: UInt32, encoded: Int)] = []
+    static let remembered = 64
     private var decodedEpoch: UInt16 = 0
     private(set) var decoded: UInt32 = 0
     private var decodedBitmap: UInt32 = 0
@@ -31,6 +35,8 @@ struct QUICRecovery {
         newEpoch(epoch)
         sent.append(Sent(frame: frame, encoded: encoded, at: now))
         sent.removeAll { now - $0.at > 2 }
+        numbers.append((frame, encoded))
+        if numbers.count > Self.remembered { numbers.removeFirst(numbers.count - Self.remembered) }
         guard recovery else { return nil }
         recoverySentAt = now
         defer { owedSince = nil }
@@ -39,12 +45,12 @@ struct QUICRecovery {
 
     private mutating func newEpoch(_ e: UInt16) {
         guard e != epoch else { return }
-        epoch = e; sent = []; handled = nil; outstanding = nil; askedAt = nil; recoverySentAt = nil
+        epoch = e; sent = []; numbers = []; handled = nil; outstanding = nil; askedAt = nil; recoverySentAt = nil
         decoded = 0; decodedBitmap = 0; decodedMovedAt = nil
     }
 
-    /// This connection's number for an encoded frame it was sent (last 2 s).
-    func frame(forEncoded encoded: Int) -> UInt32? { sent.last { $0.encoded == encoded }?.frame }
+    /// This connection's number for an encoded frame it was sent (its last `remembered` frames).
+    func frame(forEncoded encoded: Int) -> UInt32? { numbers.last { $0.encoded == encoded }?.frame }
 
     /// The device handed this connection's `frame` (current epoch) to its decoder.
     func confirms(frame: UInt32) -> Bool {
@@ -67,11 +73,14 @@ struct QUICRecovery {
         }
         outstanding = nil
         // Frames went out, yet the newest decoded frame has not moved: the oldest of them is lost.
-        if let oldest = sent.first(where: { $0.frame > decoded }),
-           now - max(oldest.at, decodedMovedAt ?? oldest.at) >= 2 * interval + 1.5 * rtt + Self.reportCadence,
-           handled.map({ oldest.frame > $0 }) ?? true {
-            return loss(oldest.frame, now: now, as: .ackTimeout)
-        }
+        let wait = 2 * interval + 1.5 * rtt + Self.reportCadence
+        guard let oldest = sent.first(where: { $0.frame > decoded }),
+              now - max(oldest.at, decodedMovedAt ?? oldest.at) >= wait else { return nil }
+        if handled.map({ oldest.frame > $0 }) ?? true { return loss(oldest.frame, now: now, as: .ackTimeout) }
+        // Already handled, and still not decoded: the recovery frame (or the request) was lost too,
+        // and on a still window nothing else would ask again. Retry as a nack would.
+        let anchor = max(askedAt ?? -.infinity, recoverySentAt ?? -.infinity)
+        if now - anchor >= wait { askedAt = now; recoverySentAt = nil; return .retry }
         return nil
     }
 

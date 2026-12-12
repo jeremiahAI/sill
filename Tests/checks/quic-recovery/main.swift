@@ -51,6 +51,17 @@ check(t.report(report(3, decoded: 3), now: max(limit, 0.06 + 2 * iv + 1.5 * rtt 
       "timeout: a nack of the oldest unacknowledged frame")
 check(t.report(report(4, nack: 4, decoded: 3), now: 0.35, rtt: rtt, interval: iv) == nil, "the device's nack of the same frame is no second event")
 check(t.report(report(5, decoded: 3), now: 0.36, rtt: rtt, interval: iv) == nil, "one timeout per frame")
+check(t.report(report(6, decoded: 3), now: 0.6, rtt: rtt, interval: iv) == .retry, "the timed-out frame still not decoded: a retry")
+check(t.report(report(7, decoded: 3), now: 0.61, rtt: rtt, interval: iv) == nil, "the retry restarts the wait")
+_ = t.sent(epoch: 1, frame: 6, encoded: 6, at: 0.62, recovery: true)
+check(t.report(report(8, decoded: 6), now: 1.2, rtt: rtt, interval: iv) == nil, "decoded past it: nothing owed")
+// The ref's frame number outlives the 2 s window (a still window between).
+var old = QUICRecovery()
+_ = old.sent(epoch: 1, frame: 10, encoded: 50, at: 0, recovery: true)
+_ = old.sent(epoch: 1, frame: 11, encoded: 51, at: 5, recovery: false)
+check(old.frame(forEncoded: 50) == 10, "a frame sent 5 s ago keeps its number")
+for f in 12...(12 + QUICRecovery.remembered) { _ = old.sent(epoch: 1, frame: UInt32(f), encoded: 40 + f, at: 6, recovery: false) }
+check(old.frame(forEncoded: 50) == nil, "only the last frames are remembered")
 var still = QUICRecovery()
 _ = still.sent(epoch: 1, frame: 1, encoded: 1, at: 0, recovery: true)
 check(still.report(report(decoded: 1), now: 10, rtt: rtt, interval: iv) == nil, "a still window: nothing unacknowledged, no timeout")
