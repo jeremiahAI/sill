@@ -93,6 +93,37 @@ for i in 2...102 {
     feed(&calm, i: i, now: t, sent: Int64(t * 1_000_000), arrival: Int64(t * 1_000_000), packets: 1)
 }
 check(calm.target == 4_000_000, "received below half target cannot earn headroom")
+// Rate-limited is not app-limited: received under half the target while the encoder drops frames
+// to fit it (admission, byte budget, VideoToolbox's cap) says nothing about the path.
+func lowReceived(dropAge: Double?) -> QUICRate {
+    var rate = QUICRate(ceiling: 8_000_000)
+    rate.remember(epoch: 1, frame: 1, first: 0, last: 1, packets: 1, now: 0)
+    rate.tick(now: 1)
+    _ = rate.takeCounts()
+    for i in 2...42 {
+        let t = 1 + Double(i - 2) * 0.05
+        if let dropAge { rate.rateLimitedDrop(at: t - dropAge) }
+        feed(&rate, i: i, now: t, sent: Int64(t * 1_000_000), arrival: Int64(t * 1_000_000), packets: 1)
+    }
+    return rate
+}
+let limited = lowReceived(dropAge: 0.1)
+check(limited.received < 0.5 * 4_000_000 && limited.target > 4_000_000 && limited.counts.incRateLimited > 0
+      && limited.counts.noIncRecv == 0, "recent rate drops: a low received rate still increases (\(limited.target), \(limited.counts))")
+check(limited.target <= limited.ceiling, "rate-limited increases stay under the ceiling")
+let appLimited = lowReceived(dropAge: nil)
+check(appLimited.target == 4_000_000 && appLimited.counts.noIncRecv > 0 && appLimited.counts.incRateLimited == 0,
+      "no rate drops: a low received rate cannot increase (\(appLimited.counts))")
+let oldDrops = lowReceived(dropAge: 0.6)
+check(oldDrops.target == 4_000_000 && oldDrops.counts.noIncRecv > 0 && oldDrops.counts.incRateLimited == 0,
+      "rate drops older than 0.5 s: no increase (\(oldDrops.counts))")
+var bounded = lowReceived(dropAge: 0.1)
+for i in 43...400 {
+    let t = 1 + Double(i - 2) * 0.05
+    bounded.rateLimitedDrop(at: t)
+    feed(&bounded, i: i, now: t, sent: Int64(t * 1_000_000), arrival: Int64(t * 1_000_000), packets: 1)
+}
+check(bounded.target == bounded.ceiling, "rate-limited growth stops at the ceiling (\(bounded.target))")
 
 var growing = QUICRate(ceiling: 8_000_000)
 var decrease: (time: Double, target: Double)?

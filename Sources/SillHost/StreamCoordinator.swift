@@ -3315,7 +3315,8 @@ package final class StreamCoordinator {
             syntheticCapture.start(width: width, height: height, fps: fps)
         }
         encoder = enc
-        server.configureRate(bitrate: streamBitrate) { [weak enc] target in enc?.setRateTarget(target) }
+        server.configureRate(bitrate: streamBitrate, consumer: { [weak enc] target in enc?.setRateTarget(target) },
+                             rateDrops: { [weak enc] in enc?.lastRateDropAt })
         encoderAsked = asked
         placeholderStreams = picture == .placeholder
         active = source

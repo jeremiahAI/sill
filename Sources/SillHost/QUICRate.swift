@@ -83,6 +83,9 @@ struct QUICRate {
     struct Counts: Equatable {
         var cutOveruse = 0, cutLoss = 0, cutSilence = 0
         var noIncrease = 0, noIncUnderuse = 0, noIncHold = 0, noIncRecv = 0, noIncCeiling = 0
+        /// Increases made with received under half the target because the encoder was dropping
+        /// frames to fit it: rate-limited, not app-limited.
+        var incRateLimited = 0
         /// Reports over 100 ‰ that did not cut: loss parity and nacks recover, the trend not rising.
         var randomLoss = 0
     }
@@ -104,11 +107,20 @@ struct QUICRate {
     private var overGroups = 0
     private struct RateSample { let at: Double; let first: UInt32; let last: UInt32; let bytes: Double }
     private var samples: [RateSample] = []
+    /// When the encoder last threw a frame away to fit the target (its frame admission, byte budget
+    /// or VideoToolbox's data-rate cap). Within `samples`' 0.5 s, a received rate under half the
+    /// target is the target's own doing and says nothing about the path.
+    private var rateDropAt: Double?
 
     /// A new running bitrate (a pipeline restart) keeps what the link taught: only the ceiling moves.
     mutating func setCeiling(_ value: Double) {
         ceiling = max(300_000, value)
         target = min(target, ceiling)
+    }
+
+    /// The encoder dropped a frame because of the rate at `at` (host monotonic seconds).
+    mutating func rateLimitedDrop(at: Double) {
+        rateDropAt = max(rateDropAt ?? at, at)
     }
 
     mutating func takeCounts() -> Counts {
@@ -245,12 +257,17 @@ struct QUICRate {
                     decreasedAt = now
                 }
             case .normal:
+                // Under half the target is app-limited only if the encoder dropped nothing to fit it.
+                let rateLimited = rateDropAt.map { now - $0 <= 0.5 } ?? false
+                let low = received < 0.5 * target
                 if holding { counts.noIncrease += 1; counts.noIncHold += 1 }
-                else if received < 0.5 * target { counts.noIncrease += 1; counts.noIncRecv += 1 }
+                else if low, !rateLimited { counts.noIncrease += 1; counts.noIncRecv += 1 }
                 else if target >= ceiling { counts.noIncrease += 1; counts.noIncCeiling += 1 }
                 else if lastOveruse == nil || target < 0.9 * lastOveruse! {
+                    if low { counts.incRateLimited += 1 }
                     target *= pow(1.08, elapsed)
                 } else {
+                    if low { counts.incRateLimited += 1 }
                     // The round trip is the control stream's ping, which waits behind its own
                     // retransmissions under random loss (1.6–4 s on profile C, where the datagram
                     // path's is ~0.2 s): read as is, one packet a round trip is a few kbit/s a second.

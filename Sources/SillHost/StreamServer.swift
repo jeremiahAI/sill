@@ -1402,6 +1402,7 @@ final class StreamServer {
                 guard let report = QUICFeedback.parse(data),
                       report.version == (client.transport.generation3 ? 2 : 1) else { return }
                 self.ensureRate(client)
+                if let at = self.rateDrops?() { client.quicRate?.rateLimitedDrop(at: at) }
                 if client.quicRate?.report(report, now: ProcessInfo.processInfo.systemUptime, rtt: client.rateRTT) == true {
                     client.lastHeardAt = Date().timeIntervalSince1970
                     self.heard(ObjectIdentifier(client.connection))
@@ -1712,11 +1713,14 @@ final class StreamServer {
 
     private var rateCeiling: Int?
     private var rateConsumer: ((Double?) -> Void)?
+    private var rateDrops: (() -> Double?)?
 
-    func configureRate(bitrate: Int?, consumer: ((Double?) -> Void)? = nil) {
+    /// `rateDrops`: when the encoder last dropped a frame to fit the target (host uptime), read on `queue`.
+    func configureRate(bitrate: Int?, consumer: ((Double?) -> Void)? = nil, rateDrops: (() -> Double?)? = nil) {
         queue.async { [self] in
             rateCeiling = bitrate
             rateConsumer = consumer
+            self.rateDrops = rateDrops
             // Controllers live with their connection: a restart's new bitrate only moves the ceiling.
             if let bitrate { for client in clients.values { client.quicRate?.setCeiling(Double(bitrate)) } }
             publishRate()
@@ -1734,7 +1738,8 @@ final class StreamServer {
         guard let c = counts else { return }
         for (key, n) in [("rate.cutOveruse", c.cutOveruse), ("rate.cutLoss", c.cutLoss), ("rate.cutSilence", c.cutSilence),
                          ("rate.noIncrease", c.noIncrease), ("rate.noIncUnderuse", c.noIncUnderuse), ("rate.noIncHold", c.noIncHold),
-                         ("rate.noIncRecv", c.noIncRecv), ("rate.noIncCeiling", c.noIncCeiling), ("rate.randomLoss", c.randomLoss)] where n > 0 {
+                         ("rate.noIncRecv", c.noIncRecv), ("rate.noIncCeiling", c.noIncCeiling), ("rate.randomLoss", c.randomLoss),
+                         ("rate.incRateLimited", c.incRateLimited)] where n > 0 {
             Stats.shared.add(key, n)
         }
     }

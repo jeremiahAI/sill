@@ -67,6 +67,10 @@ final class HEVCEncoder {
     private var rateTimer: DispatchSourceTimer?
     private var rateTimerID = 0
     private var rateRetired = false
+    /// Under `lock`: host uptime of the last frame dropped to fit the rate (`enc.rateDrop`, which
+    /// includes `enc.budgetDrop`, and `enc.vtDropped`), for QUICRate's app-limited guard.
+    private var rateDropAt: Double?
+    var lastRateDropAt: Double? { lock.lock(); defer { lock.unlock() }; return rateDropAt }
     private let prioritizeSpeed: Bool
     /// The session frames go into. It changes only in `submit`, on `encodeQueue`, when a new one
     /// replaces it; read there and in `deinit`.
@@ -609,8 +613,15 @@ final class HEVCEncoder {
         switch admission {
         case .goesIn: break
         case .waits(let replaced): if replaced { bump("enc.mailboxDrop") }   // newer frame wins
-        case .dropped: bump(isDead ? "enc.deadDrop" : "enc.rateDrop")
+        case .dropped:
+            if isDead { bump("enc.deadDrop") } else { bump("enc.rateDrop"); noteRateDrop() }
         }
+    }
+
+    private func noteRateDrop() {
+        lock.lock()
+        rateDropAt = ProcessInfo.processInfo.systemUptime
+        lock.unlock()
     }
 
     /// encodeQueue: frames go into VideoToolbox one after another, in the order they were let in,
@@ -716,7 +727,7 @@ final class HEVCEncoder {
             guard status == noErr, let sampleBuffer else {
                 self.bump("enc.error")
                 // Status 0 with FrameDropped: the low-latency rate control skipped it (no error).
-                if status == noErr, flags.contains(.frameDropped) { self.bump("enc.vtDropped") }
+                if status == noErr, flags.contains(.frameDropped) { self.bump("enc.vtDropped"); self.noteRateDrop() }
                 self.sayStatus(status, refused: false, ack: ack, refresh: refresh, forced: forced, mode: outputMode)
                 // A dropped frame's acknowledgement may never have reached the encoder: pass it again.
                 if let ack { self.rearm(ack, epoch: outputEpoch) }
