@@ -103,6 +103,13 @@ struct QUICRecovery {
     /// been handed it whole, a gen-1 or gen-2 QUIC one never.
     enum Voter { case decoded(QUICRecovery), handedOver(Set<Int>), never }
 
+    /// How a client of the audience votes (step3-contract.md §5): a gen-3 one by its decoded set, a
+    /// TCP one by frames handed over whole, and any other QUIC one (generation 1 or 2) never.
+    static func voter(_ recovery: QUICRecovery, generation3: Bool, overQUIC: Bool, handedOver: () -> Set<Int>) -> Voter {
+        if generation3 { return .decoded(recovery) }
+        return overQUIC ? .never : .handedOver(handedOver())
+    }
+
     /// The newest candidate (newest first) every member of the audience confirms.
     static func acknowledged(candidates: [Int], audience: [Voter]) -> Int? {
         guard !audience.isEmpty else { return nil }

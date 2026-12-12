@@ -308,9 +308,9 @@ final class StreamServer {
         let candidates = ltrFrames.filter { $0.encoded > (ackedEncoded ?? -1) }.reversed().map(\.encoded)
         guard !candidates.isEmpty else { return }
         let audience: [QUICRecovery.Voter] = clients.values.map { c in
-            if c.transport.generation3 { return .decoded(c.quicRecovery) }
-            if c.transport.generation2 || (c.transport.quic != nil && c.transport.generation >= 2) { return .never }
-            return .handedOver(Set(ltrFrames.filter { $0.handedOver.contains(c.transport.identity) }.map(\.encoded)))
+            QUICRecovery.voter(c.quicRecovery, generation3: c.transport.generation3, overQUIC: c.transport.quic != nil) {
+                Set(ltrFrames.filter { $0.handedOver.contains(c.transport.identity) }.map(\.encoded))
+            }
         }
         guard let chosen = QUICRecovery.acknowledged(candidates: candidates, audience: audience),
               let token = ltrFrames.first(where: { $0.encoded == chosen })?.token else { return }

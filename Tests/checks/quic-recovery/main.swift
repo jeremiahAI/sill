@@ -23,6 +23,13 @@ check(QUICRecovery.acknowledged(candidates: candidates, audience: [.decoded(a), 
 check(QUICRecovery.acknowledged(candidates: candidates, audience: [.decoded(a), .handedOver([101, 102, 103, 104, 105, 106])]) == 105, "a TCP client by frames handed over")
 check(QUICRecovery.acknowledged(candidates: candidates, audience: [.decoded(a), .never]) == nil, "a gen-2 client blocks every ack")
 check(QUICRecovery.acknowledged(candidates: candidates, audience: []) == nil, "no audience, no ack")
+// Who votes how: a gen-1 QUIC client (video on its reliable stream) never, as a gen-2 one.
+func votes(_ v: QUICRecovery.Voter) -> String { switch v { case .decoded: return "decoded"; case .handedOver: return "handedOver"; case .never: return "never" } }
+check(votes(QUICRecovery.voter(a, generation3: true, overQUIC: true) { [] }) == "decoded", "gen 3 votes by its decoded set")
+check(votes(QUICRecovery.voter(a, generation3: false, overQUIC: true) { [] }) == "never", "gen 1 or 2 over QUIC never")
+check(votes(QUICRecovery.voter(a, generation3: false, overQUIC: false) { [] }) == "handedOver", "TCP by frames handed over")
+check(QUICRecovery.acknowledged(candidates: candidates, audience: [.decoded(a), QUICRecovery.voter(b, generation3: false, overQUIC: true) { Set(candidates) }]) == nil,
+      "a gen-1 QUIC client beside a gen-3 one blocks every ack")
 check(QUICRecovery.acknowledged(candidates: [], audience: [.decoded(a)]) == nil, "no candidates")
 // Nacks: a loss event once per frame, newer ones again, retries after rtt + 2 intervals.
 var n = QUICRecovery()
