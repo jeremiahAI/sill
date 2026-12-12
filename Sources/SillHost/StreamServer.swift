@@ -2490,6 +2490,14 @@ final class StreamServer {
                 }
                 // Too far behind, or no longer reading: dropped once, before this frame is queued for it.
                 if message.kind == .frame, evicts(client, now: now, uptime: uptime) { continue }
+                // Generation 3 in low latency: a frame the host skipped for this client (its pacing,
+                // a packetizing failure) is a loss event whose recovery frame is the refresh, not a
+                // keyframe (§5). Let it through when its ref names a frame this client was sent.
+                if message.kind == .frame, client.needsKeyframe, client.transport.generation3, lowLatency,
+                   recovery?.recovery == true, !client.awaitingFirstKeyframe,
+                   encoderAckedEncoded.flatMap({ client.quicRecovery.frame(forEncoded: $0) }) != nil {
+                    client.needsKeyframe = false; client.lostDelta = false; client.keyframeWanted = false
+                }
                 if message.kind == .frame, client.route.isRemote {
                     let result = paceRemote(client, message: message, data: data, recovery: recovery?.recovery ?? false)
                     if result.ask { remoteAsked.append(client) }
