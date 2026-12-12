@@ -124,6 +124,9 @@ final class HEVCEncoder {
     private var acknowledgedToken: Int64?
     private var refreshRequested = false
     private var refreshRetries = 0
+    /// Each failing status said once, with what went into that encode (`enc.error` counts them all,
+    /// `enc.vtDropped` the frames VideoToolbox's rate control dropped with status 0).
+    private var statusesSaid: Set<String> = []
     private var fakeToken: Int64 = 0
     private let fakeLTR: Bool
 
@@ -704,7 +707,7 @@ final class HEVCEncoder {
             Thread.sleep(forTimeInterval: TestHang.hold)
         }
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
-                                                     duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [weak self] status, _, sampleBuffer in
+                                                     duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [weak self] status, flags, sampleBuffer in
             guard let self else { return }
             // A session the watchdog gave up on may still cough up late output. Its clients have
             // moved on to a new session (new size, new parameter sets): never forward it.
@@ -712,6 +715,9 @@ final class HEVCEncoder {
             guard self.frameReturned(id, bytes: bytes) else { return }
             guard status == noErr, let sampleBuffer else {
                 self.bump("enc.error")
+                // Status 0 with FrameDropped: the low-latency rate control skipped it (no error).
+                if status == noErr, flags.contains(.frameDropped) { self.bump("enc.vtDropped") }
+                self.sayStatus(status, refused: false, ack: ack, refresh: refresh, forced: forced, mode: outputMode)
                 // A dropped frame's acknowledgement may never have reached the encoder: pass it again.
                 if let ack { self.rearm(ack, epoch: outputEpoch) }
                 // VideoToolbox dropped the frame (real-time mode over its data-rate cap). A forced
@@ -728,11 +734,24 @@ final class HEVCEncoder {
             // Refused outright; the handler may never run. Free the slot ourselves, or the watchdog
             // would call a transient error a hang and drop the stream to the software encoder.
             bump("enc.refused")
+            sayStatus(status, refused: true, ack: ack, refresh: refresh, forced: forced, mode: outputMode)
             if let ack { rearm(ack, epoch: outputEpoch) }
             if forced { retryKeyframe() }
             else if refresh { retryRefresh() }
             frameReturned(id, bytes: nil)
         }
+    }
+
+    /// A failing VideoToolbox status, once per value and what the encode carried, so a run says
+    /// why frames fail (`enc.error` alone does not).
+    private func sayStatus(_ status: OSStatus, refused: Bool, ack: Int64?, refresh: Bool, forced: Bool, mode: EncoderMode.Mode) {
+        guard !quiet else { return }
+        let carried = [ack.map { _ in "an acknowledged LTR token" }, refresh && !forced ? "ForceLTRRefresh" : nil,
+                       forced ? "a forced keyframe" : nil].compactMap { $0 }
+        let key = "\(status) \(refused) \(carried)"
+        lock.lock(); let fresh = statusesSaid.insert(key).inserted; lock.unlock()
+        guard fresh else { return }
+        print("Encoder (\(software ? "software" : "hardware") HEVC \(width)×\(height), \(mode.rawValue)): a frame \(refused ? "was refused" : status == noErr ? "was dropped (no output)" : "came back") with status \(status)\(carried.isEmpty ? "" : " (it carried \(carried.joined(separator: ", ")))").")
     }
 
     /// Tokens cross the network queue back to the encoder lock. A retired session's delayed ack
