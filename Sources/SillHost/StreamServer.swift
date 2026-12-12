@@ -134,6 +134,7 @@ final class StreamServer {
         var quicRestart = true
         var videoLoss: Double?
         var quicRate: QUICRate?
+        var quicRecovery = QUICRecovery()
         var rateRTT = 0.1
         var keyframesInFlight: [(seq: Int, bytes: Int)] = []
         var keyframeBytesInFlight = 0
@@ -261,6 +262,67 @@ final class StreamServer {
     private var lowLatency = false
     private var encoderEpoch: UUID?
     private var lastRefreshRequest: TimeInterval = -.infinity
+    // Generation 3 (step3-contract.md §§2, 5), network queue. Every encoded frame's host-wide
+    // number; the low-latency frames of the last 2 s with their LTR token and the TCP clients
+    // handed them whole; the newest one acknowledged to VideoToolbox.
+    private var encodedCount = 0
+    private var ltrFrames: [(encoded: Int, token: Int64, at: TimeInterval, handedOver: Set<ObjectIdentifier>)] = []
+    private var ackedEncoded: Int?
+    private var latestAcknowledge: ((Int64) -> Void)?
+    private var sendingRecovery = false
+    private var frameInterval = 1.0 / 60
+    private var lastFrameUptime: TimeInterval?
+    private var keyframeAskedAt: TimeInterval = -.infinity
+    private var nackKeyframeAsked = false
+
+    private func askKeyframe() {
+        keyframeAskedAt = ProcessInfo.processInfo.systemUptime
+        onKeyframeNeeded?()
+    }
+
+    /// The round trip the recovery clocks use: the control stream's, which waits behind its own
+    /// retransmissions under random loss, at most 0.5 s (as the rate controller reads it).
+    private func recoveryRTT(_ client: Client) -> Double { min(0.5, max(0.02, client.rateRTT)) }
+
+    /// A gen-3 loss event or retry (step3-contract.md §5): a refresh in low latency, else a keyframe.
+    private func recover(_ client: Client, _ event: QUICRecovery.Event) {
+        switch event {
+        case .nack: Stats.shared.bump("rec.nack")
+        case .skip: Stats.shared.bump("rec.skip")
+        case .retry: Stats.shared.bump("rec.retry")
+        case .ackTimeout: Stats.shared.bump("rec.ackTimeout")
+        }
+        if lowLatency {
+            askRefresh()
+        } else {
+            nackKeyframeAsked = true
+            askKeyframe()
+        }
+        if event != .retry { judgeEncoder(lossTo: client.device ?? "\(client.connection.endpoint)") }
+    }
+
+    /// Before each encode the newest low-latency frame every client of the audience confirms goes
+    /// to VideoToolbox, once (step3-contract.md §5, "Acks"): only while every QUIC client is gen 3.
+    private func acknowledgeGen3() {
+        guard lowLatency, let acknowledge = latestAcknowledge else { return }
+        let candidates = ltrFrames.filter { $0.encoded > (ackedEncoded ?? -1) }.reversed().map(\.encoded)
+        guard !candidates.isEmpty else { return }
+        let audience: [QUICRecovery.Voter] = clients.values.map { c in
+            if c.transport.generation3 { return .decoded(c.quicRecovery) }
+            if c.transport.generation2 || (c.transport.quic != nil && c.transport.generation >= 2) { return .never }
+            return .handedOver(Set(ltrFrames.filter { $0.handedOver.contains(c.transport.identity) }.map(\.encoded)))
+        }
+        guard let chosen = QUICRecovery.acknowledged(candidates: candidates, audience: audience),
+              let token = ltrFrames.first(where: { $0.encoded == chosen })?.token else { return }
+        ackedEncoded = chosen
+        acknowledge(token)
+    }
+
+    /// The estimator's input to EncoderMode: any gen-3 connection in overuse; nil with none.
+    private func gen3Overuse() -> Bool? {
+        let rates = clients.values.filter { $0.transport.generation3 && !$0.evicted }.compactMap(\.quicRate)
+        return rates.isEmpty ? nil : rates.contains { $0.signal == .overuse }
+    }
 
     /// Main actor, before creating an encoder. Preserve loss history across pipeline restarts.
     func configureEncoder(setting: EncoderMode.Setting, available: Bool) -> EncoderMode.Mode {
@@ -286,7 +348,9 @@ final class StreamServer {
 
     /// Network queue; a loss uses uptime just as the once-a-second sweep does.
     private func judgeEncoder(lossTo device: String? = nil) {
-        guard let next = encoderMode?.update(now: ProcessInfo.processInfo.systemUptime, loss: device != nil) else { return }
+        guard let next = encoderMode?.update(now: ProcessInfo.processInfo.systemUptime, loss: device != nil,
+                                             overuse: gen3Overuse()) else { return }
+        let byOveruse = encoderMode?.enteredByOveruse ?? false
         onEncoderModeNeeded?(next) { [weak self] ok, unavailable in
             guard let self else { return }
             self.queue.async {
@@ -306,9 +370,10 @@ final class StreamServer {
                 }
                 Stats.shared.bump("enc.switches")
                 if next == .lowLatency {
-                    print("Encoder: low-latency mode (2 frames lost to \(device ?? "a remote device") in 10 s).")
+                    print(byOveruse ? "Encoder: low-latency mode (the rate estimator in overuse for 2 s)."
+                          : "Encoder: low-latency mode (2 frames lost to \(device ?? "a remote device") in 10 s).")
                 } else {
-                    print("Encoder: normal mode again (60 s without a lost frame).")
+                    print("Encoder: normal mode again (60 s without a lost frame or overuse).")
                 }
             }
         }
@@ -1335,6 +1400,14 @@ final class StreamServer {
                         if rate.signal == .overuse { Stats.shared.bump("rate.overuse") }
                         Self.addRateCounts(client.quicRate?.takeCounts())
                     }
+                    if client.transport.generation3 {
+                        if let event = client.quicRecovery.report(report, now: ProcessInfo.processInfo.systemUptime,
+                                                                  rtt: self.recoveryRTT(client), interval: self.frameInterval) {
+                            self.recover(client, event)
+                        }
+                        self.acknowledgeGen3()
+                        if client.quicRate?.signal == .overuse { self.judgeEncoder() }
+                    }
                     self.publishRate()
                 }
                 return
@@ -1773,7 +1846,7 @@ final class StreamServer {
             for client in keyWaiting { client.keyframeWanted = false }
             ask = true
         }
-        if ask { onKeyframeNeeded?() }
+        if ask { askKeyframe() }
     }
 
     /// When each registered client was last heard from (the header of any message, a ping included),
@@ -2138,6 +2211,7 @@ final class StreamServer {
         } else if header.kind == .pairingWanted && client.route.isRemote {
             // "Show your pairing code" comes only from a device near the Mac: ignored here.
         } else if header.kind == .keyframeRequest {
+            if client.transport.generation3 { self.nackKeyframeAsked = true }
             if self.lowLatency {
                 // Decoder interruption needs parameter sets/a real keyframe, even if a
                 // pacing refresh is already on its way. Never acknowledge deltas it skips.
@@ -2277,18 +2351,33 @@ final class StreamServer {
                 }
                 if message.kind == .frame, !client.quicVideo.encodedFrame() { client.transport.cancel() }
             }
+            let uptimeNow = ProcessInfo.processInfo.systemUptime
+            if message.kind == .frame {
+                encodedCount += 1
+                if let last = lastFrameUptime { frameInterval = min(0.1, max(1.0 / 120, 0.9 * frameInterval + 0.1 * (uptimeNow - last))) }
+                lastFrameUptime = uptimeNow
+            }
             if lockGate.withholds(message.kind, picture: picture) {
                 if message.kind == .frame {
                     Stats.shared.add("quic.videoDropped", clients.values.filter { $0.transport.generation2 }.count)
+                    for c in clients.values where c.transport.generation3 && !c.awaitingFirstKeyframe {
+                        if let event = c.quicRecovery.skipped(epoch: c.quicVideo.epoch, frame: c.quicVideo.frame, now: uptimeNow) { recover(c, event) }
+                    }
                 }
                 withheld(message.kind, for: nil); return
             }
+            let encoderEpochAtStart = encoderEpoch
             if message.kind == .frame, let recovery {
                 let wasLowLatency = lowLatency
                 lowLatency = recovery.mode == .lowLatency
                 Stats.shared.encoderLowLatency = streaming && lowLatency
                 if encoderEpoch != recovery.epoch {
                     let needsNewReference = encoderEpoch != nil && (lowLatency || wasLowLatency)
+                    if message.isKeyframe, encoderEpoch != nil, lowLatency != wasLowLatency,
+                       clients.values.contains(where: { $0.transport.generation3 }) {
+                        Stats.shared.bump("rec.key"); Stats.shared.bump("rec.keyMode")
+                    }
+                    ltrFrames = []; ackedEncoded = nil
                     encoderEpoch = recovery.epoch
                     for c in clients.values where needsNewReference {
                         c.lostDelta = false
@@ -2321,22 +2410,51 @@ final class StreamServer {
             var remoteAsked: [Client] = []
             let audience = Set(clients.values.map { $0.transport.identity })
             var sent: Set<ObjectIdentifier> = []
+            let epochKeyframe = message.kind == .frame && message.isKeyframe && recovery.map { encoderEpochAtStart != $0.epoch } ?? false
+            if message.kind == .frame { sendingRecovery = recovery?.recovery ?? false }
             defer {
+                sendingRecovery = false
                 if message.kind == .frame {
                     for c in clients.values where c.transport.generation2 && !sent.contains(c.transport.identity) {
                         Stats.shared.bump("quic.videoDropped")
+                        // A frame encoded and not sent to a gen-3 client is a loss for it at once (§5).
+                        if c.transport.generation3, !c.awaitingFirstKeyframe,
+                           let event = c.quicRecovery.skipped(epoch: c.quicVideo.epoch, frame: c.quicVideo.frame, now: uptime) {
+                            recover(c, event)
+                        }
                     }
+                    let gen3Sent = clients.values.contains { $0.transport.generation3 && sent.contains($0.transport.identity) }
+                    if gen3Sent, recovery?.recovery == true {
+                        Stats.shared.bump("rec.refresh"); Stats.shared.add("rec.refreshBytes", data.count)
+                    }
+                    // Keyframes after the first (an epoch's own are rec.keyMode's or a new stream's).
+                    if gen3Sent, message.isKeyframe, !epochKeyframe {
+                        Stats.shared.bump("rec.key")
+                        if nackKeyframeAsked { Stats.shared.bump("rec.keyNack") }
+                        else if uptime - keyframeAskedAt > 1 { Stats.shared.bump("rec.keyPeriodic") }
+                    }
+                    if message.isKeyframe { nackKeyframeAsked = false }
                 }
-                if !clients.values.contains(where: { $0.transport.generation2 }),
+                let quicClients = clients.values.filter { $0.transport.generation2 }
+                if quicClients.isEmpty,
                    let token = RecoveryPolicy.acknowledgedToken(recovery?.token, audience: audience, sent: sent) {
                     acknowledge?(token)
+                } else if !quicClients.isEmpty, quicClients.allSatisfy({ $0.transport.generation3 }), message.kind == .frame,
+                          let recovery, recovery.mode == .lowLatency {
+                    // Generation 3: a token is acknowledged once every client confirms its frame.
+                    if let token = recovery.token {
+                        ltrFrames.append((encodedCount, token, uptime, sent))
+                        ltrFrames.removeAll { uptime - $0.at > 2 }
+                    }
+                    latestAcknowledge = acknowledge
+                    acknowledgeGen3()
                 }
                 if homeAsked {
                     homeKeyframeRequests.recordRequest(now: uptime)
                 }
                 // A later client in this same broadcast may have supplied the entry loss.
                 // Recheck after the whole audience: its replacement already owes the keyframe.
-                if homeAsked || remoteAsked.contains(where: { !awaitingLowLatency($0) }) { onKeyframeNeeded?() }
+                if homeAsked || remoteAsked.contains(where: { !awaitingLowLatency($0) }) { askKeyframe() }
             }
             for client in clients.values where client.connection.state == .ready && !client.evicted {
                 if message.kind == .parameterSets, !client.route.isRemote {
@@ -2503,7 +2621,7 @@ final class StreamServer {
         if client.route.isRemote {
             client.keyframeWanted = true     // asked for when its queue is idle and one is due (`paceRemote`, `sweep`)
         } else {
-            onKeyframeNeeded?()
+            askKeyframe()
         }
     }
 
@@ -2787,20 +2905,29 @@ final class StreamServer {
             if isFrame {
                 quic.openVideo()
                 let messages = isKeyframe ? [lastParameterSets, data].compactMap { $0 } : [data]
-                let unit = QUICVideoPacketizer.unit(token: client.quicVideo.frame, messages: messages)
+                // Generation 3: a recovery frame names the newest frame acknowledged to VideoToolbox (§2).
+                let recoveryUnit = client.transport.generation3 && sendingRecovery && !isKeyframe
+                let ref = recoveryUnit ? ackedEncoded.flatMap { client.quicRecovery.frame(forEncoded: $0) } ?? .max : .max
+                let unit = QUICVideoPacketizer.unit(token: client.quicVideo.frame, ref: ref, messages: messages)
                 guard quic.datagramReady, !isKeyframe || lastParameterSets != nil,
                       let packets = QUICVideoPacketizer.packetize(unit: unit, epoch: client.quicVideo.epoch,
                         frame: client.quicVideo.frame, keyframe: isKeyframe, loss: client.videoLoss,
-                        sent: UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000)) else {
+                        sent: UInt32(truncatingIfNeeded: DispatchTime.now().uptimeNanoseconds / 1000),
+                        recovery: recoveryUnit) else {
                     client.needsKeyframe = true; client.keyframeWanted = true; client.lostDelta = false
                     if remoteKeyframeDue(now) {
                         lastRemoteKeyframeRequest = now
                         client.keyframeWanted = false
-                        onKeyframeNeeded?()
+                        askKeyframe()
                     }
                     return false
                 }
                 datagrams = packets
+                if client.transport.generation3,
+                   let waited = client.quicRecovery.sent(epoch: client.quicVideo.epoch, frame: client.quicVideo.frame, encoded: encodedCount,
+                                                         at: ProcessInfo.processInfo.systemUptime, recovery: isKeyframe || recoveryUnit) {
+                    Stats.shared.add("rec.nackToSendMs", Int((waited * 1000).rounded()), maximum: true)
+                }
                 Stats.shared.bump("quic.videoFrames")
                 Stats.shared.add("quic.videoDatagrams", packets.count)
                 Stats.shared.add("quic.videoParity", packets.filter { $0[$0.startIndex + 1] & 4 != 0 }.count)

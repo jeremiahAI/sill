@@ -10,6 +10,9 @@ package struct EncoderMode {
     private var losses: [TimeInterval] = []
     private var lastLoss: TimeInterval?
     private var lastSwitch: TimeInterval?
+    private var overuseSince: TimeInterval?
+    /// Why the last transition to low latency happened (for the host's line).
+    package private(set) var enteredByOveruse = false
 
     package init(setting: Setting = .auto, available: Bool) {
         self.setting = setting
@@ -17,8 +20,10 @@ package struct EncoderMode {
         mode = available && setting == .lowLatency ? .lowLatency : .normal
     }
 
-    /// Returns a new mode only on a transition. Forced settings never transition.
-    package mutating func update(now: TimeInterval, loss: Bool = false) -> Mode? {
+    /// Returns a new mode only on a transition. Forced settings never transition. `overuse`, the
+    /// rate estimator's state (step3-contract.md §5), is nil when this call has no news of it.
+    package mutating func update(now: TimeInterval, loss: Bool = false, overuse: Bool? = nil) -> Mode? {
+        if let overuse { overuseSince = overuse ? (overuseSince ?? now) : nil }
         guard available, setting == .auto else { return nil }
         if loss {
             lastLoss = now
@@ -31,10 +36,16 @@ package struct EncoderMode {
         let next: Mode
         switch mode {
         case .normal:
-            guard loss, losses.count == 2, now - losses[0] <= 10 else { return nil }
+            let byLoss = loss && losses.count == 2 && now - losses[0] <= 10
+            let byOveruse = overuseSince.map { now - $0 >= 2 } ?? false
+            guard byLoss || byOveruse else { return nil }
+            enteredByOveruse = !byLoss
             next = .lowLatency
         case .lowLatency:
-            guard let lastLoss, now - lastLoss >= 60 else { return nil }
+            // Leaving needs 60 s with no loss event since the later of the last loss and the entry,
+            // and the estimator out of overuse.
+            let quietSince = max(lastLoss ?? -.infinity, lastSwitch ?? -.infinity)
+            guard quietSince > -.infinity, now - quietSince >= 60, overuseSince == nil else { return nil }
             next = .normal
             losses = []
         }

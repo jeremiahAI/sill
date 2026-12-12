@@ -1875,3 +1875,10 @@ QUIC generation 2 (beside generation 1):
   shares its original input delivery path across sequenced carriers, and accounts each video
   datagram completion in existing pacing. `StreamCoordinator.swift` carries the encoder epoch
   beside parameter sets so repeated keyframe parameter sets do not count as stream restarts.
+
+QUIC generation 3 (step3-contract.md, beside generations 1 and 2):
+- `Sources/SillHost/QUICRecovery.swift` — pure per-connection recovery state: the device's decoded
+  set (feedback version 2), nacks as loss events, retries, the ack timeout, skipped frames, and the
+  ack choice across an audience; `Tests/checks/quic-recovery`. StreamServer keeps the low-latency
+  frames' LTR tokens, acknowledges the newest frame every client confirms, marks recovery frames
+  (flags bit1, `ref`) and counts `rec.*`; QUICRate's `Counts` give `rate.cut*`/`rate.noInc*`.

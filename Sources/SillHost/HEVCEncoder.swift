@@ -220,7 +220,9 @@ final class HEVCEncoder {
         // Keyframes are requested on demand (new client, dropped delta, source switch); this is
         // only a safety interval. Longer intervals cut the periodic IDR hitch; 4 s is the value
         // every working stream so far has used.
-        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, (fps * 4) as CFNumber)
+        // In low-latency mode recovery is by LTR refresh (step3-contract.md §2): the periodic
+        // keyframe is effectively off (an hour of frames; 0 is not documented for this key).
+        set(kVTCompressionPropertyKey_MaxKeyFrameInterval, (mode == .lowLatency ? fps * 3600 : fps * 4) as CFNumber)
         set(kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber)
         set(kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber)
         set(kVTCompressionPropertyKey_DataRateLimits, [bitrate / 8, 1] as CFArray)
