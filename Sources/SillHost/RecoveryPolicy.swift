@@ -7,6 +7,9 @@ enum RecoveryPolicy {
         let mode: EncoderMode.Mode
         let token: Int64?
         let recovery: Bool
+        /// The LTR token this encode passed in `AcknowledgedLTRTokens` (gen 3: what a recovery
+        /// frame's `ref` may name is what VideoToolbox had been told, not what the host has chosen since).
+        var acknowledged: Int64? = nil
     }
 
     /// Include even evicted-but-connected, not-ready and image-busy clients in `audience`.

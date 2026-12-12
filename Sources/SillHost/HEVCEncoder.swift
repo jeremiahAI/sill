@@ -712,6 +712,8 @@ final class HEVCEncoder {
             guard self.frameReturned(id, bytes: bytes) else { return }
             guard status == noErr, let sampleBuffer else {
                 self.bump("enc.error")
+                // A dropped frame's acknowledgement may never have reached the encoder: pass it again.
+                if let ack { self.rearm(ack, epoch: outputEpoch) }
                 // VideoToolbox dropped the frame (real-time mode over its data-rate cap). A forced
                 // keyframe must not go with it: on a static window nothing would ask again and a
                 // client waiting for a keyframe would wait for good.
@@ -720,12 +722,13 @@ final class HEVCEncoder {
                 return
             }
             self.bump("enc.out")
-            self.handle(sampleBuffer, epoch: outputEpoch, mode: outputMode, refresh: refresh && !forced, syntheticToken: syntheticToken)
+            self.handle(sampleBuffer, epoch: outputEpoch, mode: outputMode, refresh: refresh && !forced, syntheticToken: syntheticToken, acknowledged: ack)
         }
         if status != noErr {
             // Refused outright; the handler may never run. Free the slot ourselves, or the watchdog
             // would call a transient error a hang and drop the stream to the software encoder.
             bump("enc.refused")
+            if let ack { rearm(ack, epoch: outputEpoch) }
             if forced { retryKeyframe() }
             else if refresh { retryRefresh() }
             frameReturned(id, bytes: nil)
@@ -739,6 +742,11 @@ final class HEVCEncoder {
         guard self.epoch == epoch, mode == .lowLatency else { return }
         // Only the newest globally delivered frame is needed, keeping this mailbox bounded too.
         acknowledgedToken = token
+    }
+
+    private func rearm(_ token: Int64, epoch: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        if self.epoch == epoch, mode == .lowLatency, acknowledgedToken == nil { acknowledgedToken = token }
     }
 
     private func retryRefresh() {
@@ -903,7 +911,7 @@ final class HEVCEncoder {
         if !quiet { Stats.shared.bump(key) }
     }
 
-    private func handle(_ sb: CMSampleBuffer, epoch: UUID, mode: EncoderMode.Mode, refresh: Bool, syntheticToken: Int64?) {
+    private func handle(_ sb: CMSampleBuffer, epoch: UUID, mode: EncoderMode.Mode, refresh: Bool, syntheticToken: Int64?, acknowledged: Int64?) {
         var isKey = true
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
            let first = arr.first, let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
@@ -928,7 +936,7 @@ final class HEVCEncoder {
         // TEST ONLY: a software refresh is an ordinary delta marked recovery. This is correct
         // only because the fake never drops an encoder reference; it does not prove HEVC LTR.
         let frame = RecoveryPolicy.Frame(epoch: epoch, mode: mode, token: mode == .lowLatency ? token : nil,
-                                         recovery: refresh && !isKey)
+                                         recovery: refresh && !isKey, acknowledged: acknowledged)
         onOutput?(data, isKey, ps, frame)
         onEncoded?(data, isKey, ps)
     }

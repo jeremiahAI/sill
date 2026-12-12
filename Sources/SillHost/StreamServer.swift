@@ -268,6 +268,10 @@ final class StreamServer {
     private var encodedCount = 0
     private var ltrFrames: [(encoded: Int, token: Int64, at: TimeInterval, handedOver: Set<ObjectIdentifier>)] = []
     private var ackedEncoded: Int?
+    /// The newest acknowledged frame VideoToolbox has been handed (an encode carried its token),
+    /// which a recovery frame's `ref` names; `ackedTokens` maps the recent acks' tokens back.
+    private var encoderAckedEncoded: Int?
+    private var ackedTokens: [(token: Int64, encoded: Int)] = []
     private var latestAcknowledge: ((Int64) -> Void)?
     private var sendingRecovery = false
     private var frameInterval = 1.0 / 60
@@ -315,6 +319,8 @@ final class StreamServer {
         guard let chosen = QUICRecovery.acknowledged(candidates: candidates, audience: audience),
               let token = ltrFrames.first(where: { $0.encoded == chosen })?.token else { return }
         ackedEncoded = chosen
+        ackedTokens.append((token, chosen))
+        if ackedTokens.count > 16 { ackedTokens.removeFirst(ackedTokens.count - 16) }
         acknowledge(token)
     }
 
@@ -1402,11 +1408,12 @@ final class StreamServer {
                         Self.addRateCounts(client.quicRate?.takeCounts())
                     }
                     if client.transport.generation3 {
-                        if let event = client.quicRecovery.report(report, now: ProcessInfo.processInfo.systemUptime,
-                                                                  rtt: self.recoveryRTT(client), interval: self.frameInterval) {
-                            self.recover(client, event)
-                        }
+                        let event = client.quicRecovery.report(report, now: ProcessInfo.processInfo.systemUptime,
+                                                               rtt: self.recoveryRTT(client), interval: self.frameInterval)
+                        // The ack first: a refresh asked for now (a still window re-encodes at once)
+                        // must carry the newest frame the report confirms.
                         self.acknowledgeGen3()
+                        if let event { self.recover(client, event) }
                         // Every report, normal ones too: a spell broken by a normal report must end.
                         self.judgeEncoder()
                     }
@@ -2379,7 +2386,7 @@ final class StreamServer {
                        clients.values.contains(where: { $0.transport.generation3 }) {
                         Stats.shared.bump("rec.key"); Stats.shared.bump("rec.keyMode")
                     }
-                    ltrFrames = []; ackedEncoded = nil
+                    ltrFrames = []; ackedEncoded = nil; encoderAckedEncoded = nil; ackedTokens = []
                     encoderEpoch = recovery.epoch
                     for c in clients.values where needsNewReference {
                         c.lostDelta = false
@@ -2414,6 +2421,10 @@ final class StreamServer {
             var sent: Set<ObjectIdentifier> = []
             let epochKeyframe = message.kind == .frame && message.isKeyframe && recovery.map { encoderEpochAtStart != $0.epoch } ?? false
             if message.kind == .frame { sendingRecovery = recovery?.recovery ?? false }
+            if message.kind == .frame, let token = recovery?.acknowledged,
+               let acked = ackedTokens.last(where: { $0.token == token })?.encoded {
+                encoderAckedEncoded = max(encoderAckedEncoded ?? acked, acked)
+            }
             defer {
                 sendingRecovery = false
                 if message.kind == .frame {
@@ -2909,7 +2920,7 @@ final class StreamServer {
                 let messages = isKeyframe ? [lastParameterSets, data].compactMap { $0 } : [data]
                 // Generation 3: a recovery frame names the newest frame acknowledged to VideoToolbox (§2).
                 let recoveryUnit = client.transport.generation3 && sendingRecovery && !isKeyframe
-                let ref = recoveryUnit ? ackedEncoded.flatMap { client.quicRecovery.frame(forEncoded: $0) } ?? .max : .max
+                let ref = recoveryUnit ? encoderAckedEncoded.flatMap { client.quicRecovery.frame(forEncoded: $0) } ?? .max : .max
                 let unit = QUICVideoPacketizer.unit(token: client.quicVideo.frame, ref: ref, messages: messages)
                 guard quic.datagramReady, !isKeyframe || lastParameterSets != nil,
                       let packets = QUICVideoPacketizer.packetize(unit: unit, epoch: client.quicVideo.epoch,
