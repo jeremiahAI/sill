@@ -42,6 +42,12 @@ enum MainMenu {
         view.addItem(withTitle: "Capture Keyboard", action: #selector(AppDelegate.toggleCaptureKeyboard(_:)), keyEquivalent: "")
         view.addItem(withTitle: "Full Screen", action: #selector(AppDelegate.viewerFullScreen(_:)), keyEquivalent: "")
         view.addItem(.separator())
+        // No key equivalents: ⌘+, ⌘- and ⌘0 belong to the remote screen. Pinch zooms too, and a
+        // two-finger double tap goes back to fit (StreamView, ViewerZoom).
+        view.addItem(withTitle: "Zoom In", action: #selector(AppDelegate.viewerZoomIn(_:)), keyEquivalent: "")
+        view.addItem(withTitle: "Zoom Out", action: #selector(AppDelegate.viewerZoomOut(_:)), keyEquivalent: "")
+        view.addItem(withTitle: "Zoom to Fit", action: #selector(AppDelegate.viewerZoomToFit(_:)), keyEquivalent: "")
+        view.addItem(.separator())
         view.addItem(withTitle: "Disconnect", action: #selector(AppDelegate.disconnectViewer(_:)), keyEquivalent: "")
 
         let window = submenu(in: main, title: "Window")

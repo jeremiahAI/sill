@@ -101,6 +101,66 @@ public enum ViewerGeometry {
     }
 }
 
+/// The Mac viewer's own zoom of the picture: a trackpad pinch in a stream window zooms that window's view
+/// of the remote screen, from fit up to `maxScale`, about the point under the fingers, and two fingers pan
+/// it while zoomed in. Nothing of it goes to the host; the viewport the host is told stays the window's.
+/// Like the iOS app's Zoom Picture (StreamZoom), the default there. Every point is in the view's
+/// coordinates (top-left origin); `fit` is `ViewerGeometry.rect`, the picture at 1×.
+public struct ViewerZoom: Equatable, Sendable {
+    public static let maxScale: CGFloat = 5
+    public private(set) var scale: CGFloat = 1
+    /// The picture's point (0…1 of its size) at the middle of the view.
+    public private(set) var focus = CGPoint(x: 0.5, y: 0.5)
+    public init() {}
+    public var zoomed: Bool { scale > 1 }
+
+    /// Where the picture is drawn: `fit` scaled up, never leaving a gap on an axis it covers, and
+    /// centred on an axis it does not yet fill.
+    public func rect(fit: CGRect, bounds: CGRect) -> CGRect {
+        guard fit.width > 0, fit.height > 0 else { return fit }
+        let size = CGSize(width: fit.width * scale, height: fit.height * scale)
+        return CGRect(x: Self.origin(size.width, focus.x, bounds.minX, bounds.width),
+                      y: Self.origin(size.height, focus.y, bounds.minY, bounds.height), width: size.width, height: size.height)
+    }
+    /// A pinch of `magnification` (NSEvent's: 0.1 is 10% larger) with the fingers at `point`: the
+    /// picture's point under them stays under them, unless an edge stops it.
+    public mutating func magnify(by magnification: CGFloat, at point: CGPoint, fit: CGRect, bounds: CGRect) {
+        zoom(to: scale * (1 + magnification), at: point, fit: fit, bounds: bounds)
+    }
+    public mutating func zoom(to target: CGFloat, at point: CGPoint, fit: CGRect, bounds: CGRect) {
+        let old = rect(fit: fit, bounds: bounds)
+        guard old.width > 0, old.height > 0, target.isFinite else { return }
+        let under = CGPoint(x: (point.x - old.minX) / old.width, y: (point.y - old.minY) / old.height)
+        scale = min(Self.maxScale, max(1, target))
+        let size = CGSize(width: fit.width * scale, height: fit.height * scale)
+        focus = CGPoint(x: (bounds.midX - (point.x - under.x * size.width)) / size.width,
+                        y: (bounds.midY - (point.y - under.y * size.height)) / size.height)
+        settle(fit: fit, bounds: bounds)
+    }
+    /// Two fingers moving by `dx`, `dy` points (NSEvent's scrolling deltas): the picture follows them.
+    public mutating func pan(dx: CGFloat, dy: CGFloat, fit: CGRect, bounds: CGRect) {
+        let old = rect(fit: fit, bounds: bounds)
+        guard old.width > 0, old.height > 0 else { return }
+        focus = CGPoint(x: (bounds.midX - (old.minX + dx)) / old.width, y: (bounds.midY - (old.minY + dy)) / old.height)
+        settle(fit: fit, bounds: bounds)
+    }
+    /// A two-finger double tap: back to fit when zoomed in, else 2× about `point`.
+    public mutating func toggle(at point: CGPoint, fit: CGRect, bounds: CGRect) {
+        if zoomed { reset() } else { zoom(to: 2, at: point, fit: fit, bounds: bounds) }
+    }
+    public mutating func reset() { scale = 1; focus = CGPoint(x: 0.5, y: 0.5) }
+
+    /// Keeps `focus` where the clamped rect puts it, so a pan past an edge is not stored to undo later.
+    private mutating func settle(fit: CGRect, bounds: CGRect) {
+        let r = rect(fit: fit, bounds: bounds)
+        focus = CGPoint(x: (bounds.midX - r.minX) / r.width, y: (bounds.midY - r.minY) / r.height)
+    }
+    private static func origin(_ size: CGFloat, _ focus: CGFloat, _ min: CGFloat, _ extent: CGFloat) -> CGFloat {
+        guard size > extent else { return min + (extent - size) / 2 }
+        return Swift.min(min, Swift.max(min + extent - size, min + extent / 2 - focus * size))
+    }
+}
+
 public enum ViewerScroll {
     public static func delta(dx: Double, dy: Double, precise: Bool, size: CGSize) -> CGPoint? {
         guard size.width > 0, size.height > 0, dx != 0 || dy != 0 else { return nil }

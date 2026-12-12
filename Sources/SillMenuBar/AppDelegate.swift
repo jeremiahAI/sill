@@ -153,12 +153,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     @objc func toggleCaptureKeyboard(_ sender: Any?) { viewer.toggleCaptureKeyboard() }
     @objc func viewerFullScreen(_ sender: Any?) { viewer.toggleFullScreen() }
     @objc func disconnectViewer(_ sender: Any?) { viewer.disconnect() }
+    @objc func viewerZoomIn(_ sender: Any?) { viewer.zoomIn() }
+    @objc func viewerZoomOut(_ sender: Any?) { viewer.zoomOut() }
+    @objc func viewerZoomToFit(_ sender: Any?) { viewer.zoomToFit() }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(toggleExactKeys(_:)): item.state = viewer.exactKeys ? .on : .off; return viewer.hasActiveStream
         case #selector(toggleCaptureKeyboard(_:)): item.state = viewer.capturesKeyboard ? .on : .off; return viewer.hasActiveStream
-        case #selector(viewerFullScreen(_:)), #selector(disconnectViewer(_:)): return viewer.hasActiveStream
+        case #selector(viewerFullScreen(_:)), #selector(disconnectViewer(_:)), #selector(viewerZoomIn(_:)): return viewer.hasActiveStream
+        case #selector(viewerZoomOut(_:)), #selector(viewerZoomToFit(_:)): return viewer.hasActiveStream && viewer.zoomed
         default: return true
         }
     }
