@@ -318,10 +318,11 @@ final class StreamServer {
         acknowledge(token)
     }
 
-    /// The estimator's input to EncoderMode: any gen-3 connection in overuse; nil with none.
-    private func gen3Overuse() -> Bool? {
-        let rates = clients.values.filter { $0.transport.generation3 && !$0.evicted }.compactMap(\.quicRate)
-        return rates.isEmpty ? nil : rates.contains { $0.signal == .overuse }
+    /// The estimator's input to EncoderMode: any gen-3 connection in overuse. With none connected
+    /// it is false, so an overuse spell does not outlive the last gen-3 client (EncoderMode would
+    /// otherwise enter low latency 2 s later for TCP alone, or never leave it).
+    private func gen3Overuse() -> Bool {
+        clients.values.contains { $0.transport.generation3 && !$0.evicted && $0.quicRate?.signal == .overuse }
     }
 
     /// Main actor, before creating an encoder. Preserve loss history across pipeline restarts.
@@ -1406,7 +1407,8 @@ final class StreamServer {
                             self.recover(client, event)
                         }
                         self.acknowledgeGen3()
-                        if client.quicRate?.signal == .overuse { self.judgeEncoder() }
+                        // Every report, normal ones too: a spell broken by a normal report must end.
+                        self.judgeEncoder()
                     }
                     self.publishRate()
                 }
