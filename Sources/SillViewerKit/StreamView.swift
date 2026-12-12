@@ -242,7 +242,8 @@ final class StreamView: NSView, NSTextInputClient {
         guard let p = point(event,clamp: action == .leftUp || action == .rightUp || event.type == .leftMouseDragged || event.type == .rightMouseDragged) else { return }
         if action == .leftDown { pressed.insert(.leftUp) } else if action == .rightDown { pressed.insert(.rightUp) }
         client.sendInput(.pointer(action,x: p.x,y: p.y))
-        if zoom.zoomed { localMouse = convert(event.locationInWindow,from: nil); followHost = false; startFollowing() }
+        localMouse = convert(event.locationInWindow,from: nil)
+        if zoom.zoomed { followHost = false; startFollowing() }
     }
     override func mouseMoved(with e: NSEvent) { mouse(e,.move) }
     override func mouseDragged(with e: NSEvent) { mouse(e,.move) }

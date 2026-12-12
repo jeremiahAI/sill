@@ -19,7 +19,6 @@ What it does now, like Screen Sharing and the iOS app's Zoom Picture (`PinchRout
 - Clicks, drags and the remote pointer map through the zoomed rect (`pictureRect`), so they land on
   the remote pixel drawn under them at every zoom. Letterbox clicks are still refused while the
   picture doesn't fill an axis. The cursor rect is the visible part of the picture.
-
 - While zoomed in, the view follows the pointer, the way Chrome Remote Desktop does (Jeremiah, the same
   day: "the screen should follow the cursor if zoomed in. Just the way remote desktop does"). This
   Mac's mouse in the 48-point band at an edge pushes the view that way, faster the deeper in, up to
