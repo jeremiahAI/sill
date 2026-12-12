@@ -48,10 +48,33 @@ public struct QUICVideoHeader: Equatable {
 }
 
 public enum QUICVideoPacketizer {
-    public static func parity(keyframe: Bool, firstBlockCount k: Int, loss: Double?) -> Int {
-        let loss = loss ?? 0
-        if !keyframe { return loss >= 1 ? 1 : 0 }
-        return max(1, (k * (loss > 5 ? 30 : 20) + 99) / 100)
+    /// Chance a frame's block may still be lost to random loss after parity (more than R of its K+R gone).
+    public static let residualLoss = 0.01
+    /// Keyframes and recovery frames: a lost one costs a round trip more.
+    public static let residualLossCritical = 0.001
+    /// Below this measured loss (percent) a delta frame carries no parity.
+    public static let deltaParityFloor = 0.5
+
+    /// R per 100-packet block: the smallest R whose binomial tail P(more than R of K+R lost) at the
+    /// device's measured raw packet loss is within the residual target, capped at max(1, K/2).
+    /// Keyframes keep their fixed floor of 20 % (30 % above 5 % loss) of the first block.
+    public static func parity(keyframe: Bool, recovery: Bool = false, firstBlockCount k: Int, loss: Double?) -> Int {
+        let loss = loss.flatMap { $0.isFinite ? $0 : nil } ?? 0
+        let floor = keyframe ? max(1, (k * (loss > 5 ? 30 : 20) + 99) / 100) : 0
+        guard k > 0, loss >= deltaParityFloor else { return floor }
+        let cap = min(max(1, k / 2), 255 - k)
+        let target = keyframe || recovery ? residualLossCritical : residualLoss
+        let p = min(0.5, loss / 100), odds = p / (1 - p)
+        var r = 0
+        while r < cap {
+            // P(X <= r) for X ~ Binomial(k + r, p), summed term by term.
+            let m = Double(k + r)
+            var term = pow(1 - p, m), held = term
+            for i in 0..<r { term *= (m - Double(i)) / Double(i + 1) * odds; held += term }
+            if 1 - held <= target { break }
+            r += 1
+        }
+        return max(floor, r)
     }
     public static func unit(token: UInt32, ref: UInt32 = .max, messages: [Data]) -> Data {
         var d = Data(); d.appendBigEndian(token); d.appendBigEndian(ref)
@@ -63,7 +86,7 @@ public enum QUICVideoPacketizer {
         let p = QUICVideoHeader.payloadSize
         guard !unit.isEmpty, unit.count <= QUICVideoHeader.maxPackets * p else { return nil }
         let n = (unit.count + p - 1) / p
-        let r = parity(keyframe: keyframe, firstBlockCount: min(100, n), loss: loss)
+        let r = parity(keyframe: keyframe, recovery: recovery, firstBlockCount: min(100, n), loss: loss)
         let tail = (unit.count - 1) % p + 1
         let data = (0..<n).map { Data(unit.dropFirst($0 * p).prefix(p)) }
         var packets: [Data] = []

@@ -44,14 +44,53 @@ check(QUICReedSolomon.encode(vector, parity: Int.max) == nil, "overflow-safe par
 check(QUICReedSolomon.decode(k: 3, parity: Int.max, packets: [:], length: 10) == nil, "overflow-safe decode bound")
 check(QUICReedSolomon.decode(k: 3, parity: 2, packets: [0: vector[0]], length: 10) == nil, "insufficient packets")
 check(QUICReedSolomon.decode(k: 3, parity: 2, packets: [0: vector[0], 1: vector[1], 8: vector[0]], length: 10) == nil, "invalid RS index")
-for (k, loss, expected) in [(1, 0.0, 1), (6, 0.0, 2), (7, 6.0, 3), (3, 5.0, 1), (3, 5.01, 1), (10, 5.0, 2), (10, 5.01, 3), (100, 0.0, 20), (100, 6.0, 30)] {
+for (k, loss, expected) in [(1, 0.0, 1), (6, 0.0, 2), (7, 6.0, 3), (3, 5.0, 1), (3, 5.01, 1), (10, 5.0, 4), (10, 5.01, 4), (100, 0.0, 20), (100, 5.0, 20), (100, 5.01, 30), (100, 6.0, 30)] {
     check(QUICVideoPacketizer.parity(keyframe: true, firstBlockCount: k, loss: loss) == expected, "parity percentage")
-}
-for (loss, expected) in [(0.0, 0), (0.99, 0), (1.0, 1), (2.0, 1), (99.0, 1)] {
-    check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 100, loss: loss) == expected, "delta threshold")
 }
 check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 10, loss: nil) == 0, "nil delta loss")
 check(QUICVideoPacketizer.parity(keyframe: true, firstBlockCount: 10, loss: nil) == 2, "nil key loss")
+
+// Parity sized to the frame and the loss: P(more than R of K+R lost) within the residual target.
+func residual(k: Int, r: Int, loss: Double) -> Double {
+    let p = loss / 100, m = k + r
+    return (r + 1 > m ? [] : Array((r + 1)...m)).reduce(0.0) { sum, i in
+        sum + exp(lgamma(Double(m + 1)) - lgamma(Double(i + 1)) - lgamma(Double(m - i + 1)) + Double(i) * log(p) + Double(m - i) * log(1 - p))
+    }
+}
+for (k, loss, expected) in [(1, 2.0, 1), (15, 2.0, 2), (15, 5.0, 4), (60, 5.0, 8), (1, 1.0, 1), (5, 5.0, 2), (30, 2.0, 3)] {
+    check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: k, loss: loss) == expected, "delta r for n=\(k) p=\(loss)")
+}
+for loss in [nil, 0.0, 0.49] as [Double?] {
+    for k in [1, 15, 100] {
+        check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: k, loss: loss) == 0, "no parity on deltas without loss")
+        check(QUICVideoPacketizer.parity(keyframe: false, recovery: true, firstBlockCount: k, loss: loss) == 0, "no parity on recovery without loss")
+    }
+}
+check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 15, loss: .nan) == 0, "non-finite loss is no loss")
+check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 15, loss: 0.5) == 1, "delta parity from 0.5 % loss")
+for k in [1, 2, 3, 5, 15, 30, 60, 100] {
+    for loss in [0.0, 0.5, 1, 2, 5, 6, 10, 30] {
+        let today = max(1, (k * (loss > 5 ? 30 : 20) + 99) / 100)
+        let key = QUICVideoPacketizer.parity(keyframe: true, firstBlockCount: k, loss: loss)
+        let delta = QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: k, loss: loss)
+        let recovery = QUICVideoPacketizer.parity(keyframe: false, recovery: true, firstBlockCount: k, loss: loss)
+        let cap = max(1, k / 2)
+        check(key >= today, "keyframe keeps its floor")
+        check(recovery >= delta && key >= delta, "recovery and keyframes no looser than deltas")
+        check(delta <= cap && recovery <= cap && key <= max(cap, today) && k + key <= 255, "caps")
+        guard loss >= 0.5 else { continue }
+        for (r, target) in [(delta, 0.01), (recovery, 0.001)] where r < cap {
+            check(residual(k: k, r: r, loss: loss) <= target * 1.000001, "residual within target n=\(k) p=\(loss)")
+        }
+        for (r, target) in [(delta, 0.01), (recovery, 0.001)] where r > 0 {
+            check(residual(k: k, r: r - 1, loss: loss) > target, "smallest r n=\(k) p=\(loss)")
+        }
+    }
+}
+check(QUICVideoPacketizer.parity(keyframe: false, recovery: true, firstBlockCount: 15, loss: 2) == 3, "recovery tighter at n=15 p=2")
+check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 100, loss: 99) == 50, "cap at half the block")
+check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 1, loss: 99) == 1, "cap at least one")
+check(QUICVideoPacketizer.parity(keyframe: false, firstBlockCount: 0, loss: 5) == 0, "empty block")
 
 // Receiver in the check is independent of packetizer order and trims using N/tail, never an
 // expected byte count. Every block is recovered from an arbitrary selection of its K+R packets.
@@ -119,6 +158,22 @@ for size in [1, 1000, 1058, 1059, 2138, 4301, 9700, 108_000, 108_001, 256_123] {
                 }
             }
         }
+    }
+}
+// A 15-packet delta at 2 % loss: any R packets lost decodes; R+1 lost data packets fails cleanly.
+do {
+    let unit = QUICVideoPacketizer.unit(token: 5, messages: [Data((0..<16_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })])
+    let n = (unit.count + 1079) / 1080, tail = (unit.count - 1) % 1080 + 1
+    let packets = QUICVideoPacketizer.packetize(unit: unit, epoch: 3, frame: 4, keyframe: false, loss: 2, sent: 1)!
+    let r = packets.count - n
+    check(n == 15 && r == 2 && packets.allSatisfy { QUICVideoHeader.parse($0).map { Int($0.r) == r } == true }, "sized delta packets")
+    for _ in 0..<50 {
+        var kept = packets; kept.shuffle(using: &rng); kept.removeLast(r)
+        check(reassemble(kept, n: n, tail: tail, r: r) == unit, "delta survives R random losses")
+    }
+    for _ in 0..<20 {
+        let lost = Set((0..<n).shuffled(using: &rng).prefix(r + 1))
+        check(reassemble(packets.enumerated().filter { !lost.contains($0.offset) }.map(\.element), n: n, tail: tail, r: r) == nil, "R+1 lost data packets fail cleanly")
     }
 }
 check(QUICVideoPacketizer.packetize(unit: Data(), epoch: 1, frame: 1, keyframe: true, loss: nil, sent: 0) == nil, "empty unit")

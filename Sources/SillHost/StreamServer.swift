@@ -134,6 +134,11 @@ final class StreamServer {
         var quicRestart = true
         var videoLoss: Double?
         var quicRate: QUICRate?
+        /// Video datagram bytes sent since the last rate publish (~1 s), parity apart: parity rides on
+        /// top of the encoder's bytes, so the encoder gets the rate target times the data share.
+        var videoDataBytes = 0
+        var videoParityBytes = 0
+        var videoDataShare = 1.0
         var quicRecovery = QUICRecovery()
         var rateRTT = 0.1
         var keyframesInFlight: [(seq: Int, bytes: Int)] = []
@@ -1750,15 +1755,20 @@ final class StreamServer {
             ensureRate(client)
             client.quicRate?.tick(now: now)
             Self.addRateCounts(client.quicRate?.takeCounts())
+            let sent = client.videoDataBytes + client.videoParityBytes
+            if sent > 0 { client.videoDataShare = Double(client.videoDataBytes) / Double(sent) }
+            client.videoDataBytes = 0; client.videoParityBytes = 0
         }
-        let rates = rateCeiling == nil ? [] : clients.values.filter { $0.transport.generation2 && !$0.evicted }.compactMap { $0.quicRate }
-        let lowest = rates.min { $0.target < $1.target }
+        let rated = rateCeiling == nil ? [] : clients.values.filter { $0.transport.generation2 && !$0.evicted && $0.quicRate != nil }
+        let lowestClient = rated.min { $0.quicRate!.target < $1.quicRate!.target }
+        let lowest = lowestClient?.quicRate
+        let lowestShare = lowestClient?.videoDataShare ?? 1
         Stats.shared.gauge("rate.targetKbps", lowest.map { Int($0.target / 1000) })
         Stats.shared.gauge("rate.recvKbps", lowest.map { Int($0.received / 1000) })
         Stats.shared.gauge("rate.trendMs", lowest == nil ? nil : 0)
         Stats.shared.gauge("rate.overuse", lowest == nil ? nil : 0)
         Stats.shared.gauge("rate.reports", lowest == nil ? nil : 0)
-        rateConsumer?(lowest?.target)
+        rateConsumer?(lowest.map { $0.target * lowestShare })
     }
 
     private func sweep() {
@@ -2961,7 +2971,11 @@ final class StreamServer {
                 }
                 Stats.shared.bump("quic.videoFrames")
                 Stats.shared.add("quic.videoDatagrams", packets.count)
-                Stats.shared.add("quic.videoParity", packets.filter { $0[$0.startIndex + 1] & 4 != 0 }.count)
+                let parityPackets = packets.filter { $0[$0.startIndex + 1] & 4 != 0 }
+                Stats.shared.add("quic.videoParity", parityPackets.count)
+                let parityBytes = parityPackets.reduce(0) { $0 + $1.count }
+                client.videoParityBytes += parityBytes
+                client.videoDataBytes += packets.reduce(0) { $0 + $1.count } - parityBytes
             }
         }
         let wireBytes = datagrams?.reduce(0) { $0 + $1.count } ?? data.count

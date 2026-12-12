@@ -1,7 +1,8 @@
 # `quic-datagrams`
 
 **Checks:** The exact step2-contract.md GF(256) vector and four field values; generation negotiation;
-video header offsets, bounds, tail and flags; units and data-before-parity packet order; exhaustive
+video header offsets, bounds, tail and flags; parity sized per frame from the binomial tail at the
+measured loss (residual target, tighter for recovery and keyframes, keyframe floor, half-block cap); units and data-before-parity packet order; exhaustive
 up-to-R erasures for small frames and seeded random per-block erasures for large keyframes;
 types 5/6, 10,000 shuffled reliable events via stream/copy/both with predecessors and duplicates;
 ordered exactly-once apply, all counters, click-before-move, and the 256-record hold limit.
